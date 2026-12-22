@@ -939,7 +939,7 @@ private:
       int sec_asc = sprite.gFont.ascent;
       int sec_x = pri_right_edge + SecGapPx();
       int sec_y = base_y - sec_asc;
-      sprite.setTextColor(DimColor565(TFT_TEXT, 58), TFT_BG);
+      sprite.setTextColor(DimColor565(TFT_TEXT, 78), TFT_BG);
       sprite.drawString(sec, sec_x, sec_y);
       sprite.unloadFont();
     }
@@ -2028,7 +2028,7 @@ static const char* kCommonCss =
   ".led-i{display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;border-radius:50%;background:var(--amber);color:#0b0d07;font-size:.62rem;font-weight:800;margin-right:4px;vertical-align:1px;}"
   ".led-cds{display:flex;align-items:baseline;gap:6px;flex:none;font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;}"
   ".led-p{min-width:22px;text-align:right;font-size:1.18rem;font-weight:700;color:var(--amber);text-shadow:0 0 9px rgba(255,180,20,.38);}"
-  ".led-s{min-width:20px;text-align:left;font-size:.84rem;font-weight:600;color:var(--amber);opacity:.55;}"
+  ".led-s{min-width:20px;text-align:left;font-size:.84rem;font-weight:600;color:var(--amber);opacity:.75;}"
   ".led-empty{text-align:center;padding:8px 0;font-size:.82rem;color:var(--amber);opacity:.65;}"
   ".sec{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:12px;overflow:hidden;}"
   ".pad{padding:14px 16px;}"
