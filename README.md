@@ -1,7 +1,19 @@
-[![Build Arduino Sketch](https://github.com/coppermilk/wiener_linien_esp32_monitor/actions/workflows/main.yml/badge.svg)](https://github.com/coppermilk/wiener_linien_esp32_monitor/actions/workflows/main.yml)
 # Wiener Linien ESP32-S3 Public Transport Departure Monitor
 
-**Brief description:** The ESP32-S3 Public Transport Departure Monitor project is a small device based on the ESP32-S3 platform. It allows you to track public transport departures in real time and receive a countdown to the next departures. The project is based on the use of open data from the City of Vienna provided by Wiener Linien. (Data source: City of Vienna - https://data.wien.gv.at)
+A fork of [coppermilk/wiener_linien_esp32_monitor](https://github.com/coppermilk/wiener_linien_esp32_monitor) modernized for everyday, buttonless use in a 3D-printed case on a **LILYGO T-Display-S3**.
+
+## What's new in this fork
+- **Authentic Vienna LED display look:** Custom monochrome amber LED dot-matrix fonts (`LED-Pixel`) plus a smooth (`Glatt`) font option, full German UTF-8 (`ÄÖÜäöüß`), slightly rounded 1:1 Vienna U-Bahn squares (`U1`–`U6`), inline `[U]` transfer cubes, baseline-aligned bus suffixes (`13A`), and dual countdowns aligned to a shared center spine.
+- **Auto-sized 1–4 rows:** Pick 1–4 specific `(stop, line, direction)` entries — the display automatically scales font sizes and row heights to fill the full screen.
+- **Built-in Vienna stop search (no RBL lookup needed):** 6,700+ realtime Wiener Linien stop/line/direction entries embedded compressed in flash, with optional per-line minimum-minutes filtering (`ab X min`) and `↑`/`↓` ordering.
+- **Clean local web UI & buttonless operation:** Always-on settings at `http://wienerlinien.local/` (live no-reboot saves, clickable 2.4 GHz Wi-Fi scanner, instant display on/off & brightness slider), captive-portal AP setup (`wl-monitor-ap` / `wienerlinien`), browser/CLI **OTA firmware updates** (`/update`), and 5× power-cycle Wi-Fi reset.
+- **Vienna sunset dimming & Night Mode:** Smooth NOAA solar-elevation dimming around Vienna sunset/sunrise plus scheduled Night Mode (ST7789 sleep, pauses API polling) with temporary wake-up.
+- **Polite real-time polling:** Live Wiener Linien OGD Monitor API (`/ogd_realtime/monitor`) polled every 15s in a single bundled request with automatic error backoff & recovery.
+- **Local toolchain & pixel-exact previewer:** Reproducible `Makefile` (`make build`, `make flash`, `make ota`, `make preview`) + Python font generator (`tools/generate_wl_fonts.py`), stop DB builder (`tools/generate_stops_header.py`), and 320×170 pixel-exact simulator (`tools/render_preview.py`).
+
+---
+
+**Original description:** The ESP32-S3 Public Transport Departure Monitor project is a small device based on the ESP32-S3 platform. It allows you to track public transport departures in real time and receive a countdown to the next departures. The project is based on the use of open data from the City of Vienna provided by Wiener Linien. (Data source: City of Vienna - https://data.wien.gv.at)
 
 https://github.com/coppermilk/wiener_linien_esp32_monitor/assets/25866713/15eaa64c-565c-4828-9e0d-c0c5b81a090a
 

@@ -1,4 +1,9 @@
+#include <algorithm>
 #include <ArduinoJson.h>  // by Benoit Blanchon 6.21.3
+#include <cmath>
+#include <DNSServer.h>    // bundled with esp32:esp32 core
+#include <ESPmDNS.h>      // bundled with esp32:esp32 core
+#include <esp_system.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -6,538 +11,423 @@
 #include <HTTPClient.h>
 #include <limits>
 #include <map>
-#include <SPIFFS.h>
+#include <Preferences.h>  // bundled with esp32:esp32 core
 #include <SPI.h>
-#include <TFT_eSPI.h>  // by Bodmer 2.5.0 installed manual
+#include <SPIFFS.h>
+#include <TFT_eSPI.h>  // by Bodmer 2.5.0 (Setup206_LilyGo_T_Display_S3.h)
+#include <time.h>
 #include <unordered_map>
+#include <Update.h>  // bundled with esp32:esp32 core
 #include <vector>
-#include <WiFiManager.h>  // by tzapu 2.0.16
+#include <WebServer.h>  // bundled with esp32:esp32 core
+#include <WiFi.h>       // bundled with esp32:esp32 core
+#include <Wire.h>
+#include "stops_data.h"
+#include "wl_fonts.h"
 
 //#define DEBUG_SERIAL_WIEN_MONITOR 0
-#define TFT_BG tft.color565(0, 5, 0)
-#define TFT_TEXT tft.color565(255, 240, 93)
+
+// Hardware pins for LILYGO T-Display-S3
+#define PIN_BOOT_BTN 0
+#define PIN_KEY_BTN 14
+#define PIN_POWER_ON 15
+#define PIN_TFT_BL 38
+#define PIN_TOUCH_INT 16
+#define PIN_TOUCH_SCL 17
+#define PIN_TOUCH_SDA 18
+#define PIN_TOUCH_RST 21
+#define CST816S_ADDR 0x15
+
+#define BL_LEDC_CHANNEL 0
+#define BL_LEDC_FREQ 5000
+#define BL_LEDC_RES 10
+#define BL_LEDC_MAX 1023
+
+// Vienna coordinates for accurate local sunrise/sunset calculation
+#define VIENNA_LAT 48.2082
+#define VIENNA_LON 16.3738
+
+// Vienna timezone (CET/CEST with automatic DST)
+#define VIENNA_TZ "CET-1CEST,M3.5.0,M10.5.0/3"
+
+// Warm dark olive-charcoal LED matrix background (#0B0D06 in BGR order for Setup206)
+#define TFT_BG tft.color565(6, 13, 11)
+#define TFT_TEXT g_text_color
 #define URL_BASE \
   "https://www.wienerlinien.at/ogd_realtime/monitor?" \
-  "activateTrafficInfo=stoerunglang&rbl="
+  "activateTrafficInfo=stoerunglang"
 #define JSON_CONFIG_FILE "/sample_config.json"
 
-// Forvard declaration
+// Free ESP32-S3 capacitive touch header pins on T-Display-S3
+static constexpr int kTouchPinCount = 7;
+static constexpr int kTouchPins[kTouchPinCount] = { 1, 2, 3, 10, 11, 12, 13 };
+
+// Forward declarations
 class Screen;
 class TraficManager;
-class TraficClock;
-
 struct Config;
 struct ConfigFileHandler;
 struct GlobalSettings;
-struct Monitor;
+struct DepartureItem;
 struct ScreenEntity;
-struct StringDatase;
 
-std::vector<Monitor> GetMonitorsFromJson(const String&);
-std::vector<Monitor> GetFilteredMonitors(const std::vector<Monitor>&, const String&);
+std::vector<DepartureItem> GetDeparturesFromJson(const String&);
+std::vector<DepartureItem> GetFilteredDepartures(const std::vector<DepartureItem>&, const String&);
 std::vector<String> GetSplittedStrings(String, char);
 String FixJsonMistake(String);
-String GetRandomString(int);
-String GetJson(const String&);
-template<typename T> std::vector<T> cyclicSubset(const std::vector<T>&, size_t, size_t);
+String BuildApiUrl(const String& rbl_csv);
+String GetJson(const String& rbl_csv, int& out_http_code);
 void PrintSystemInfo();
-void PrintDebugMonitor(const Monitor&);
-void PrintDegbugMonitors(const std::vector<Monitor>&);
 void ResetActionsTask(void*);
 void ScreenUpdateTask(void*);
 void UpdateDataTask(void*);
-void WiFiManagerTask();
+void TouchTask(void*);
+void WebServerTask(void*);
+void WiFiManagerTask(bool force_portal);
+String BuildSettingsPage();
+String BuildTouchLabPage();
+String BuildOtaPage();
+String GetHostname();
+void StartSettingsServer();
+void ShowStartupInfoScreen(bool force_wait);
+uint16_t HexToColor565(const String&);
+void SetBacklightPercent(uint8_t pct);
+bool IsInNightWindow();
+uint8_t ComputeTargetBrightness();
+void ToggleDisplayFromInput();
+void WakeDisplayIfNight();
+String GetFormattedTime();
 
-// Global variables
-SemaphoreHandle_t dataMutex;
+// Global synchronization & shared state
+SemaphoreHandle_t dataMutex = nullptr;
+SemaphoreHandle_t touchMutex = nullptr;
 TFT_eSPI tft = TFT_eSPI();
+WebServer settingsServer(80);
 Screen* p_screen = nullptr;
 TraficManager* pTraficManager = nullptr;
+uint16_t g_text_color = 0xFF8B;
+
+// Live display / night-mode / status state
+volatile bool g_manual_off = false;
+volatile unsigned long g_night_wake_until_ms = 0;
+volatile uint8_t g_live_brightness = 80;
+volatile bool g_manual_bright_override = false;
+volatile bool g_display_is_asleep = false;
+volatile bool g_need_full_redraw = false;
+volatile bool g_apply_display_config = false;
+volatile bool g_ota_in_progress = false;
+volatile int g_ota_progress_pct = 0;
+volatile bool g_boot_counter_cleared = false;
+volatile bool g_force_immediate_fetch = false;
+String g_status_message = "Lade Abfahrten...";
+
+// Touch diagnostics & runtime state
+struct TouchRuntimeState {
+  bool has_cst816s = false;
+  uint32_t raw[kTouchPinCount] = { 0 };
+  float baseline[kTouchPinCount] = { 0 };
+  int32_t delta[kTouchPinCount] = { 0 };
+  int32_t peak[kTouchPinCount] = { 0 };
+  int32_t combined_delta = 0;
+  int32_t combined_peak = 0;
+  uint32_t trigger_count = 0;
+  uint32_t cst_trigger_count = 0;
+  bool recalibrate_requested = false;
+  String active_mode = "off";
+  int active_threshold = 1200;
+  int active_cycles = 0x2000;
+  bool cycles_dirty = false;
+} g_touch;
 
 
 /**
  * @struct StringDatabase
- *
- * @brief A utility struct for managing string prompts and instructions.
  */
 struct StringDatabase {
-private:
-  /**
-     * @brief The prompt for finding RBL/Stop ID.
-     */
-  const static constexpr char* RBLPrompt =
-    "Find your RBL on https://till.mabe.at/rbl/."
-    "<br>Example: \"49\".<br><br><b>RBL/Stop ID:</b>";
-
-  /**
-     * @brief The prompt for filtering lines.
-     */
-  const static constexpr char* LineFilterPrompt =
-    "<i>Optional.</i>"
-    "Filter the lines to show by comma-separating the directions."
-    "If empty, all directions will be shown.<br>"
-    "Example: \"D,2,U2Z\".<br><br>"
-    "<b>Filter lines:</b>";
-
 public:
-  /**
-     * @brief Get the Wi-Fi SSID string.
-     * @return The Wi-Fi SSID string.
-     */
   static String GetWiFissid() {
-    return "Wien Transport 🚇⏱️";
+    return "wl-monitor-ap";
   }
 
-  /**
-     * @brief Get the instructions text.
-     * @return The instructions text.
-     */
-  static String GetInstructionsText() {
-    String instruction_start =
-      "Wait a few seconds or:\n"
-      "1) Take a smartphone.\n"
-      "2) Connect to Wi-Fi:\n"
-      " \"";
-    String instruction_end = "\"\n3) And follow prompts. (^_^)\n";
-    return instruction_start + GetWiFissid() + instruction_end;
-  }
-
-  /**
-     * @brief Get the RBL/Stop ID prompt.
-     * @return The RBL/Stop ID prompt.
-     */
-  static String GetRBLPrompt() {
-    return String(RBLPrompt);
-  }
-
-  /**
-     * @brief Get the line filter prompt.
-     * @return The line filter prompt.
-     */
-  static String GetLineFilterPrompt() {
-    return String(LineFilterPrompt);
-  }
-
-  /**
-     * @brief Get the prompt for specifying the number of lines to show.
-     * @param min The minimum number of lines.
-     * @param max The maximum number of lines.
-     * @param def The default number of lines.
-     * @return The prompt for specifying the number of lines to show.
-     */
-  static String GetLineCountPrompt(int min, int max, int def) {
-    String range = GetFormatRange(min, max);
-    String result =
-      "How many shown depatures do you want to show at the same time on monitor "
-      + range + "? (Default: "
-      + String(def) + "). <br>"
-                      "Example: \""
-      + String(def) + "\".<br><br>"
-                      "<b>Lines to show:</b>";
-    return result;
-  }
-
-private:
-  /**
-     * @brief Format a range of values as a string.
-     * @param min The minimum value.
-     * @param max The maximum value.
-     * @return The formatted range string.
-     *
-     * Example: GetFormatRange(1, 3) returns "1, 2, or 3".
-     */
-  static String GetFormatRange(int min, int max) {
-    if (min > max) {
-      // Swap min and max if min is greater than max
-      int temp = min;
-      min = max;
-      max = temp;
-    }
-
-    String result = "";
-
-    if (min == max) {
-      result += String(min);
-    } else if (max - min == 1) {
-      result += String(min) + " or " + String(max);
-    } else {
-      for (int i = min; i < max; i++) {
-        result += String(i) + ", ";
-      }
-      result += "or " + String(max);
-    }
-
-    return result;
+  static String GetWiFiPassword() {
+    return "wienerlinien";
   }
 };
+
+
+static int ParseHHMMToMinutes(const String& hhmm, int fallback_minutes) {
+  int colon = hhmm.indexOf(':');
+  if (colon <= 0) return fallback_minutes;
+  int h = hhmm.substring(0, colon).toInt();
+  int m = hhmm.substring(colon + 1).toInt();
+  if (h < 0 || h > 23 || m < 0 || m > 59) return fallback_minutes;
+  return h * 60 + m;
+}
+
+static String NormalizeHHMM(const String& hhmm, const char* fallback) {
+  int mins = ParseHHMMToMinutes(hhmm, -1);
+  if (mins < 0) return String(fallback);
+  char buf[6];
+  snprintf(buf, sizeof(buf), "%02d:%02d", mins / 60, mins % 60);
+  return String(buf);
+}
+
 
 struct Config {
   static const int cnt_min_lines = 1;
-  static const int cnt_max_lines = 3;
-  static const int cnt_default_lines = 2;
+  static const int cnt_max_lines = 4;
+  static const int cnt_default_lines = 3;
+  static constexpr const char* default_text_color = "#FFB414";
 
-  /**
-     * @brief Default constructor.
-     *
-     * Sets the number of lines to the default of cnt_default_lines.
-     */
   explicit Config()
-    : cnt_lines(cnt_default_lines) {}
+    : cnt_lines(cnt_default_lines),
+      text_color(default_text_color),
+      rotation(1),
+      brightness(80),
+      night_enabled(false),
+      night_start("23:00"),
+      night_end("06:30"),
+      night_brightness(0),
+      night_wake_min(5),
+      sunset_dim_enabled(true),
+      sunset_brightness(25),
+      font_style("led"),
+      touch_mode("off"),
+      touch_threshold(1200),
+      touch_cycles(0x2000) {}
 
-  /**
-     * @brief Copy constructor.
-     *
-     * Copies all of the members of the other Config object to this one.
-     *
-     * @param other The Config object to copy from.
-     */
-  Config(const Config& other)
-    : cnt_lines(other.cnt_lines),
-      lines_filter(other.lines_filter),
-      lines_rbl(other.lines_rbl) {}
-  /**
-     * @brief Assignment operator.
-     *
-     * Copies all of the members of the other Config object to this one.
-     *
-     * @param other The Config object to copy from.
-     * @return A reference to this Config object.
-     */
-  Config& operator=(const Config& other) {
-    if (this != &other) {
-      lines_filter = other.lines_filter;
-      lines_rbl = other.lines_rbl;
-      cnt_lines = other.cnt_lines;
-    }
-    return *this;
+  bool operator==(const Config& o) const {
+    return lines_filter == o.lines_filter
+           && lines_rbl == o.lines_rbl
+           && cnt_lines == o.cnt_lines
+           && text_color == o.text_color
+           && hostname == o.hostname
+           && rotation == o.rotation
+           && brightness == o.brightness
+           && night_enabled == o.night_enabled
+           && night_start == o.night_start
+           && night_end == o.night_end
+           && night_brightness == o.night_brightness
+           && night_wake_min == o.night_wake_min
+           && sunset_dim_enabled == o.sunset_dim_enabled
+           && sunset_brightness == o.sunset_brightness
+           && font_style == o.font_style
+           && touch_mode == o.touch_mode
+           && touch_threshold == o.touch_threshold
+           && touch_cycles == o.touch_cycles;
   }
+  bool operator!=(const Config& o) const { return !(*this == o); }
 
-  /**
-     * @brief Equality operator.
-     *
-     * Compares two Config objects for equality.
-     *
-     * @param other The Config object to compare to.
-     * @return True if the two Config objects are equal, false otherwise.
-     */
-  bool operator==(const Config& other) const {
-    return lines_filter == other.lines_filter
-           && lines_rbl == other.lines_rbl
-           && cnt_lines == other.cnt_lines;
-  }
-  /**
-     * @brief Inequality operator.
-     *
-     * Compares two Config objects for inequality.
-     *
-     * @param other The Config object to compare to.
-     * @return True if the two Config objects are not equal, false otherwise.
-     */
-  bool operator!=(const Config& other) const {
-    return !(*this == other);
-  }
+  void SetLinesCount(int c) { cnt_lines = verifyLinesCountInput(c); }
+  void SetLinesCount(const String& c) { cnt_lines = verifyLinesCountInput(c.toInt()); }
+  int GetLinesCountAsInt() const { return cnt_lines; }
+  String GetLinesCountAsString() const { return String(cnt_lines); }
 
-  /**
-     * @brief Sets the number of lines.
-     *
-     * Valid values are from cnt_min_lines to cnt_max_lines.
-     * If an invalid value is passed, the default
-     * value of cnt_default_lines will be used.
-     *
-     * @param count The number of lines to set.
-     */
-  void SetLinesCount(int c) {
-    cnt_lines = verifyLinesCountInput(c);
-  }
-  /**
-     * @brief Sets the number of lines.
-     *
-     * Valid values are from cnt_min_lines to cnt_max_lines.
-     * If an invalid value is passed, the default
-     * value of cnt_default_lines will be used.
-     *
-     * @param str The number of lines to set as a string.
-     */
-  void SetLinesCount(const String& c) {
-    cnt_lines = verifyLinesCountInput(c.toInt());
-  }
-
-  /**
-     * @brief Gets the number of lines as an integer.
-     *
-     * @return The number of lines.
-     */
-  int GetLinesCountAsInt() const {
-    return cnt_lines;
-  }
-  /**
-     * @brief Gets the number of lines as a string.
-     *
-     * @return The number of lines as a string.
-     */
-  const String GetLinesCountAsString() const {
-    return String(cnt_lines);
-  }
-
-  /**
-     * @brief Sets the lines filter.
-     *
-     * @param str The lines filter to set.
-     */
   void SetLinesFilter(const String& str) {
     lines_filter = str;
+    lines_filter.trim();
   }
-  /**
-     * @brief Gets the lines filter as a string.
-     *
-     * @return The lines filter as a string.
-     */
-  const String& GetLinesFilterAsString() const {
-    return lines_filter;
-  }
+  const String& GetLinesFilterAsString() const { return lines_filter; }
 
-  /**
-     * @brief Sets the lines RBL.
-     *
-     * @param str The lines RBL to set.
-     */
   void SetLinesRBL(const String& str) {
     lines_rbl = str;
+    lines_rbl.trim();
   }
-  /**
-     * @brief Sets the lines RBL.
-     *
-     * @param str The lines RBL to set as an integer.
-     */
-  void SetLinesRBL(int str) {
-    lines_rbl = String(str, DEC);
-  }
-  /**
-     * @brief Gets the lines RBL as a string.
-     *
-     * @return The lines RBL as a string.
-     */
-  const String& GetLinesRblAsString() const {
-    return lines_rbl;
-  }
-  /**
-     * @brief Gets the lines RBL as an integer.
-     *
-     * @return The lines RBL as an integer.
-     */
-  int GetLinesRblAsInt() {
-    return lines_rbl.toInt();
-  }
+  void SetLinesRBL(int v) { lines_rbl = String(v, DEC); }
+  const String& GetLinesRblAsString() const { return lines_rbl; }
 
-private:
-  /**
-     * @brief Verifies that the lines count input is valid.
-     *
-     * Valid values are from cnt_min_lines to cnt_max_lines.
-     * If an invalid value is passed, the default
-     * value of cnt_default_lines will be used.
-     *
-     * @param count The lines count input.
-     * @return The lines count input, if it is valid. Otherwise, the default
-     * count.
-     */
-  static int verifyLinesCountInput(int count) {
-    switch (count) {
-      case cnt_min_lines ... cnt_max_lines:
-        return count;
-      default:
-        return cnt_default_lines;
+  void SetTextColor(const String& str) {
+    if (str.length() == 7 && str.charAt(0) == '#') {
+      text_color = str;
     }
   }
+  const String& GetTextColorAsString() const { return text_color; }
+
+  void SetHostname(const String& str) {
+    String h;
+    for (size_t i = 0; i < str.length() && h.length() < 32; i++) {
+      char c = tolower(str[i]);
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') h += c;
+    }
+    hostname = h;
+  }
+  const String& GetHostnameRaw() const { return hostname; }
+
+  void SetRotation(int r) { rotation = (r == 3) ? 3 : 1; }
+  int GetRotation() const { return rotation; }
+
+  void SetBrightness(int b) { brightness = constrain(b, 5, 100); }
+  int GetBrightness() const { return brightness; }
+
+  void SetNightEnabled(bool e) { night_enabled = e; }
+  bool GetNightEnabled() const { return night_enabled; }
+
+  void SetNightStart(const String& s) { night_start = NormalizeHHMM(s, "23:00"); }
+  const String& GetNightStart() const { return night_start; }
+
+  void SetNightEnd(const String& s) { night_end = NormalizeHHMM(s, "06:30"); }
+  const String& GetNightEnd() const { return night_end; }
+
+  void SetNightBrightness(int b) { night_brightness = constrain(b, 0, 50); }
+  int GetNightBrightness() const { return night_brightness; }
+
+  void SetNightWakeMin(int m) { night_wake_min = constrain(m, 1, 60); }
+  int GetNightWakeMin() const { return night_wake_min; }
+
+  void SetSunsetDimEnabled(bool e) { sunset_dim_enabled = e; }
+  bool GetSunsetDimEnabled() const { return sunset_dim_enabled; }
+
+  void SetSunsetBrightness(int b) { sunset_brightness = constrain(b, 5, 100); }
+  int GetSunsetBrightness() const { return sunset_brightness; }
+
+  void SetFontStyle(const String& s) { font_style = (s == "smooth") ? "smooth" : "led"; }
+  const String& GetFontStyle() const { return font_style; }
+  bool UseSmoothFont() const { return font_style == "smooth"; }
+
+  void SetTouchMode(const String& m) {
+    if (m == "off" || m == "combined") {
+      touch_mode = m;
+      return;
+    }
+    int pin = m.toInt();
+    for (int i = 0; i < kTouchPinCount; ++i) {
+      if (kTouchPins[i] == pin) {
+        touch_mode = String(pin);
+        return;
+      }
+    }
+    touch_mode = "off";
+  }
+  const String& GetTouchMode() const { return touch_mode; }
+
+  void SetTouchThreshold(int t) { touch_threshold = constrain(t, 100, 50000); }
+  int GetTouchThreshold() const { return touch_threshold; }
+
+  void SetTouchCycles(int c) { touch_cycles = constrain(c, 0x0400, 0x8000); }
+  int GetTouchCycles() const { return touch_cycles; }
 
 private:
-  ///< The number of lines of text that can be displayed in each idx_row.
+  static int verifyLinesCountInput(int count) {
+    if (count >= cnt_min_lines && count <= cnt_max_lines) return count;
+    return cnt_default_lines;
+  }
+
   int cnt_lines;
-
-  ///< The raw lines filter. Example "D,2,6".
   String lines_filter;
-
-  ///< The lines RBL.
   String lines_rbl;
+  String text_color;
+  String hostname;
+  int rotation;
+  int brightness;
+  bool night_enabled;
+  String night_start;
+  String night_end;
+  int night_brightness;
+  int night_wake_min;
+  bool sunset_dim_enabled;
+  int sunset_brightness;
+  String font_style;
+  String touch_mode;
+  int touch_threshold;
+  int touch_cycles;
 };
 
-/**
- * @brief Class for handling configuration files.
- *
- * This class provides functions for saving and loading configuration files to
- * and from SPIFFS.
- */
+
 struct ConfigFileHandler {
-  /**
-     * @brief Saves the configuration file to SPIFFS.
-     *
-     * @param cfg The configuration to save.
-     */
-  static void SaveConfigFile(Config& cfg) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-    Serial.println(F("Saving config"));
-#endif
-    StaticJsonDocument<512> json;
+  static void SaveConfigFile(const Config& cfg) {
+    StaticJsonDocument<1536> json;
     json["lines_filter"] = cfg.GetLinesFilterAsString();
     json["rbl_id"] = cfg.GetLinesRblAsString();
     json["lines_count"] = cfg.GetLinesCountAsString();
+    json["text_color"] = cfg.GetTextColorAsString();
+    json["hostname"] = cfg.GetHostnameRaw();
+    json["rotation"] = cfg.GetRotation();
+    json["brightness"] = cfg.GetBrightness();
+    json["night_enabled"] = cfg.GetNightEnabled();
+    json["night_start"] = cfg.GetNightStart();
+    json["night_end"] = cfg.GetNightEnd();
+    json["night_brightness"] = cfg.GetNightBrightness();
+    json["night_wake_min"] = cfg.GetNightWakeMin();
+    json["sunset_dim_enabled"] = cfg.GetSunsetDimEnabled();
+    json["sunset_brightness"] = cfg.GetSunsetBrightness();
+    json["font_style"] = cfg.GetFontStyle();
+    json["touch_mode"] = cfg.GetTouchMode();
+    json["touch_threshold"] = cfg.GetTouchThreshold();
+    json["touch_cycles"] = cfg.GetTouchCycles();
 
     File file_config = SPIFFS.open(JSON_CONFIG_FILE, "w");
     if (!file_config) {
-      Serial.println("failed to open config file for writing");
+      Serial.println("Failed to open config file for writing");
+      return;
     }
-
-    serializeJsonPretty(json, Serial);
-    if (serializeJson(json, file_config) == 0) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-      Serial.println(F("Failed to write to file"));
-#endif
-    }
+    serializeJson(json, file_config);
     file_config.close();
   }
 
-  /**
-     * @brief Loads the configuration file from SPIFFS.
-     *
-     * @param cfg The configuration to load into.
-     * @return True if the config file was loaded successfully, false otherwise.
-     */
   static bool LoadConfigFile(Config& cfg) {
-    // clean FS, for testing
-    // SPIFFS.format();
-    // read configuration from FS json
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-    Serial.println("mounting FS...");
-#endif
-
     if (SPIFFS.begin(false) || SPIFFS.begin(true)) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-      Serial.println("mounted file system");
-#endif
       if (SPIFFS.exists(JSON_CONFIG_FILE)) {
-        // file exists, reading and loading
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-        Serial.println("reading config file");
-#endif
         File configFile = SPIFFS.open(JSON_CONFIG_FILE, "r");
         if (configFile) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-          Serial.println("opened config file");
-#endif
-          StaticJsonDocument<512> json;
+          StaticJsonDocument<1536> json;
           DeserializationError error = deserializeJson(json, configFile);
-          serializeJsonPretty(json, Serial);
+          configFile.close();
           if (!error) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-            Serial.println("\nparsed json");
-#endif
-
-            cfg.SetLinesFilter(json["lines_filter"].as<String>());
-            cfg.SetLinesRBL(json["rbl_id"].as<String>());
-            cfg.SetLinesCount(json["lines_count"].as<String>());
-            Serial.println("\nparsed json end");
+            cfg.SetLinesFilter(json["lines_filter"] | "");
+            cfg.SetLinesRBL(json["rbl_id"] | "");
+            cfg.SetLinesCount(json["lines_count"] | "2");
+            cfg.SetTextColor(json["text_color"] | Config::default_text_color);
+            cfg.SetHostname(json["hostname"] | "");
+            cfg.SetRotation(json["rotation"] | 1);
+            cfg.SetBrightness(json["brightness"] | 80);
+            cfg.SetNightEnabled(json["night_enabled"] | false);
+            cfg.SetNightStart(json["night_start"] | "23:00");
+            cfg.SetNightEnd(json["night_end"] | "06:30");
+            cfg.SetNightBrightness(json["night_brightness"] | 0);
+            cfg.SetNightWakeMin(json["night_wake_min"] | 5);
+            cfg.SetSunsetDimEnabled(json["sunset_dim_enabled"] | true);
+            cfg.SetSunsetBrightness(json["sunset_brightness"] | 25);
+            cfg.SetFontStyle(json["font_style"] | "led");
+            cfg.SetTouchMode(json["touch_mode"] | "off");
+            cfg.SetTouchThreshold(json["touch_threshold"] | 1200);
+            cfg.SetTouchCycles(json["touch_cycles"] | 0x2000);
             return true;
-          } else {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-            Serial.println("failed to load json config");
-#endif
           }
         }
-        configFile.close();
       }
-    } else {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-      Serial.println("failed to mount FS");
-#endif
     }
-    // end read
     return false;
   }
 
-  /**
-     * @brief Deletes the configuration file from SPIFFS.
-     */
   static void DeleteConfigFile() {
     if (SPIFFS.begin()) {
       if (SPIFFS.exists(JSON_CONFIG_FILE)) {
-        if (SPIFFS.remove(JSON_CONFIG_FILE)) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-          Serial.println("Config file successfully deleted");
-#endif
-        } else {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-          Serial.println("Failed to delete config file");
-#endif
-        }
-      } else {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-        Serial.println("Config file does not exist");
-#endif
+        SPIFFS.remove(JSON_CONFIG_FILE);
       }
       SPIFFS.end();
-    } else {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-      Serial.println("Failed to initialize SPIFFS");
-#endif
     }
   }
 };
 
+
 struct GlobalSettings {
-  ///< Number of lines of text that can be displayed on each idx_row of the
-  ///< screen.
   static constexpr int cnt_screen_lines_per_rows = 2;
-
-  ///< The number queue. Indicates how many countdown shows per cycle.
-  static constexpr int cnt_shows_countdows = 2;
-
-  ///< Number of seconds to press the soft reset button to restart the device.
   static constexpr int sec_press_soft_resset_button = 5;
-
-  ///< Number of seconds to press the hard reset button to restart the device.
   static constexpr int sec_press_hard_resset_button = 30;
-
-  ///< GPIO pin that the reset button is connected to.
-  static constexpr int pin_reset_button = 0;
-
-  ///< Number of milliseconds to delay before resetting the device if an error.
+  static constexpr int pin_reset_button = PIN_BOOT_BTN;
   static constexpr int ms_error_resset_delay = 10 * 1000;
-
-  ///< Number of milliseconds to reset esp.
-  static constexpr int ms_reboot_interval = 3 * 60 * 60 * 1000;
-
-  ///< Number of milliseconds to delay between checking the reset button state.
   static constexpr int ms_task_delay_resset_button = 1000;
-
-  ///< Number of milliseconds to delay between updating the data.
-  static constexpr int ms_task_delay_data_update = 20 * 1000;
-
-  ///< Number of milliseconds to delay between updating the screen.
-  static constexpr int ms_task_delay_screen_update = 10;
-
-  ///< real count down can be faster thet real ms_task_delay_data_update
-  ///< this offset time help meke more smoth transition
-  static constexpr int ms_additional_time_for_countdown = 50;
-
-  ///< Size of font that show in first second plug in
+  static constexpr int ms_task_delay_data_update = 15 * 1000;
+  static constexpr int ms_task_delay_screen_update = 30;
+  static constexpr int ms_page_cycle_interval = 10 * 1000;
   static constexpr int size_start_instruction_font = 4;
-
-  ///< how much pixels scroll per frame
   static constexpr int px_scrool_per_frame = 2;
 
 private:
-  ///< The configuration object.
   Config config;
-
-  ///< Whether or not the configuration file has been loaded.
   bool is_config_loaded = false;
 
 public:
-  /**
-     * @brief Gets the global settings.
-     *
-     * @return A reference to the global settings object.
-     */
   const Config& GetConfig() {
     if (!is_config_loaded) {
       is_config_loaded = ConfigFileHandler::LoadConfigFile(config);
@@ -545,1530 +435,1101 @@ public:
     return config;
   }
 
-  /**
-     * @brief Sets the global settings.
-     *
-     * @param new_config The new global settings.
-     */
   void SetConfig(const Config& new_config) {
     config = new_config;
     ConfigFileHandler::SaveConfigFile(config);
     is_config_loaded = true;
   }
 
-  /**
-     * @brief Deletes the configuration file.
-     */
   void DeleteFile() {
     ConfigFileHandler::DeleteConfigFile();
   }
 } global_settings;
 
-class SmartWatch {
-public:
-  SmartWatch(const char* function_name)
-    : function_name(function_name), start_millis(millis()) {}
 
-  unsigned long GetExecution_ms() {
-    unsigned long end_millis = millis();
-    return end_millis - start_millis;
-  }
-  ~SmartWatch() {
-#if 1
-    Serial.print("Function '");
-    Serial.print(function_name);
-    Serial.print("' executed in ");
-    Serial.print(GetExecution_ms());
-    Serial.println(" milliseconds.");
-#endif
-  }
-
-private:
-  const char* function_name;
-  unsigned long start_millis;
+struct DepartureItem {
+  int rbl;             // Source RBL / Stop ID
+  String name;         // Line name: 2, 18, 71, U3, 74A...
+  String towards;      // Direction
+  String description;  // Disruption message (optional)
+  int countdown;       // Minutes until departure
 };
 
-struct Monitor {
-  String name;         // Line name 2, 72, D etc.
-  String towards;      // Tram directions.
-  String description;  // Line alarm
-  std::vector<int> countdown;
+struct RouteSlot {
+  String name;
+  String towards;
+  String description;
+  std::vector<int> countdowns;
 };
 
 struct ScreenEntity {
-  String right_txt;  // Line name 2, 72, D etc.
+  String right_txt;      // Line name (drawn on left, with U-Bahn badge if U1-U6)
   std::vector<String> lines;
-  String left_txt;
+  String left_txt;       // Primary countdown (drawn big on right)
+  String secondary_txt;  // Following countdown (drawn smaller beside primary)
 };
+
+struct SelectedEntry {
+  int rbl;
+  String line;      // Empty = all lines at this RBL
+  int min_minutes;  // Hide departures sooner than this (0 = show all)
+};
+
+static std::vector<SelectedEntry> ParseSelectedEntries(const String& raw) {
+  std::vector<SelectedEntry> out;
+  String clean = raw;
+  clean.replace(';', ',');
+  int start = 0;
+  while (true) {
+    int idx = clean.indexOf(',', start);
+    String tok = (idx == -1) ? clean.substring(start) : clean.substring(start, idx);
+    tok.trim();
+    if (tok.length() > 0) {
+      int c1 = tok.indexOf(':');
+      SelectedEntry e;
+      e.min_minutes = 0;
+      if (c1 > 0) {
+        e.rbl = tok.substring(0, c1).toInt();
+        int c2 = tok.indexOf(':', c1 + 1);
+        if (c2 >= 0) {
+          e.line = tok.substring(c1 + 1, c2);
+          e.min_minutes = constrain(tok.substring(c2 + 1).toInt(), 0, 60);
+        } else {
+          e.line = tok.substring(c1 + 1);
+        }
+        e.line.trim();
+      } else {
+        e.rbl = tok.toInt();
+        e.line = "";
+      }
+      if (e.rbl > 0) out.push_back(e);
+    }
+    if (idx == -1) break;
+    start = idx + 1;
+  }
+  return out;
+}
+
+static uint16_t DimColor565(uint16_t c, uint8_t pct) {
+  uint16_t c1 = ((c >> 11) & 0x1F) * pct / 100;
+  uint16_t c2 = ((c >> 5) & 0x3F) * pct / 100;
+  uint16_t c3 = (c & 0x1F) * pct / 100;
+  return (c1 << 11) | (c2 << 5) | c3;
+}
+
+static String UBahnPillGlyph(const String& line) {
+  if (line.length() == 2 && (line[0] == 'U' || line[0] == 'u') && line[1] >= '1' && line[1] <= '6') {
+    char buf[4] = { (char)0xEE, (char)0x80, (char)(0x90 + (line[1] - '0')), 0 };
+    return String(buf);
+  }
+  return "";
+}
+
+// Split bus lines like "13A", "74A", "25BR" into tall digits ("13") + shorter suffix ("A")
+// matching real Vienna tram/bus stop displays.
+static bool SplitLinePrefixSuffix(const String& line, String& out_main, String& out_suffix) {
+  if (line.length() < 2 || !isDigit(line[0])) return false;
+  int split_at = 0;
+  while (split_at < (int)line.length() && isDigit(line[split_at])) split_at++;
+  if (split_at == 0 || split_at >= (int)line.length()) return false;
+  out_main = line.substring(0, split_at);
+  out_suffix = line.substring(split_at);
+  return true;
+}
 
 
 /**
- * @brief The `Screen` class represents a screen with multiple rows, each
- * displaying text and countdown information.
- *
- * This class is designed for use with TFT displays and provides methods for
- * setting and drawing text on each idx_row, as well as managing scrolling text
- * and drawing separator lines.
+ * @brief Authentic monochrome Vienna tram/bus LED display renderer (320x170).
+ *        Uses anti-aliased tall condensed smooth fonts (ÄÖÜäöüß + Vienna [U] cube),
+ *        supports 1-4 rows, baseline-aligned bus suffixes (13A), and dual countdowns.
  */
 class Screen {
 public:
-  /**
-     * @brief Constructor to initialize a `Screen` object with the specified
-     * number of rows and lines per idx_row.
-     *
-     * @param cnt_rows The number of rows on the screen.
-     * @param cnt_lines_in_row The number of lines of text that can be displayed
-     * in each idx_row.
-     */
-  Screen(int cnt_rows, int nLinesInRowCount)
-    : px_max_width_name_text(0),
-      px_max_width_countdown_text(0),
-      px_separate_line_height(3),
+  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false)
+    : sp_mid(&tft),
+      sp_mid_w(0),
+      sp_mid_h(0),
+      use_smooth(use_smooth),
+      px_max_width_name_text(0),
+      px_max_width_pri_cd(0),
+      px_max_width_sec_cd(0),
+      px_separate_line_height(2),
       px_margin_lines(2),
-      cnt_rows(cnt_rows),
-      cnt_lines_in_row(nLinesInRowCount),
-      px_margin(8),
+      cnt_rows(constrain(cnt_rows, 1, 4)),
+      cnt_lines_in_row(cnt_rows >= 3 ? 1 : nLinesInRowCount),
+      px_margin(6),
       px_min_text_sprite(std::numeric_limits<int>::max()) {
-    vec_scrolls_coords.resize(cnt_rows, std::vector<int>(nLinesInRowCount, 0));
-    vec_init_scrolls_coords.resize(cnt_rows,
-                                   std::vector<bool>(nLinesInRowCount, false));
+    vec_scrolls_coords.resize(this->cnt_rows, std::vector<int>(this->cnt_lines_in_row, 0));
+    vec_init_scrolls_coords.resize(this->cnt_rows, std::vector<bool>(this->cnt_lines_in_row, false));
+    last_left_drawn.resize(this->cnt_rows, "");
+    last_right_drawn.resize(this->cnt_rows, "");
+    last_mid_drawn.resize(this->cnt_rows, "");
+    sp_mid.setTextWrap(false, false);
+    sp_mid.loadFont(GetMiddleFont());
+    mid_font_h = sp_mid.fontHeight();
   }
 
+  ~Screen() {
+    sp_mid.unloadFont();
+    sp_mid.deleteSprite();
+  }
 
-public:
-  /**
-     * @brief Sets the content for a specific idx_row on the screen and updates
-     * its display.
-     *
-     * @param monitor The `Monitor` object containing the text and countdown
-     * information for the idx_row.
-     * @param idx_row The idx_row index to set the content for.
-     */
-  void SetRow(const ScreenEntity& monitor, int idx_row) {
-    if (idx_row > cnt_rows - 1) {
-      return;
+  void ResetLayout() {
+    px_max_width_name_text = 0;
+    px_max_width_pri_cd = 0;
+    px_max_width_sec_cd = 0;
+    px_min_text_sprite = std::numeric_limits<int>::max();
+    for (int i = 0; i < cnt_rows; ++i) {
+      last_left_drawn[i] = "";
+      last_right_drawn[i] = "";
+      last_mid_drawn[i] = "";
     }
-    const GFXfont* p_font = &FreeSansBold24pt7b;
+    FullResetScroll();
+  }
 
-    // Calculate max Sides text block size.
-    int nameTextWidth_px = CalculateFontWidth_px(p_font, monitor.right_txt);
-    SetMaxNameTextWidth_px(nameTextWidth_px);
-    int countdownTextWidth_px = CalculateFontWidth_px(p_font, monitor.left_txt);
-    SetMaxCountdownTextWidth_px(countdownTextWidth_px);
+  const uint8_t* GetPrimaryFont() const {
+    if (use_smooth) {
+      if (cnt_rows <= 2) return wl_smooth_42;
+      if (cnt_rows == 3) return wl_smooth_32;
+      return wl_smooth_22;
+    }
+    if (cnt_rows <= 2) return wl_font_42;
+    if (cnt_rows == 3) return wl_font_32;
+    return wl_font_22;
+  }
 
-    // Draw Text;
-    DrawName(monitor.right_txt, idx_row, p_font);
-    DrawCountdown(monitor.left_txt, idx_row, p_font);
+  const uint8_t* GetSuffixFont() const {
+    if (use_smooth) {
+      if (cnt_rows <= 2) return wl_smooth_32;
+      if (cnt_rows == 3) return wl_smooth_22;
+      return wl_smooth_16;
+    }
+    if (cnt_rows <= 2) return wl_font_32;
+    if (cnt_rows == 3) return wl_font_22;
+    return wl_font_16;
+  }
+
+  const uint8_t* GetMiddleFont() const {
+    if (use_smooth) {
+      return (cnt_rows <= 3) ? wl_smooth_22 : wl_smooth_16;
+    }
+    if (cnt_rows <= 3) return wl_font_22;
+    return wl_font_16;
+  }
+
+  const uint8_t* GetSecondaryFont() const {
+    if (use_smooth) {
+      return (cnt_rows <= 3) ? wl_smooth_22 : wl_smooth_16;
+    }
+    if (cnt_rows <= 3) return wl_font_22;
+    return wl_font_16;
+  }
+
+  int GetSubLinesPerRow() const { return cnt_lines_in_row; }
+  int GetRowCount() const { return cnt_rows; }
+
+  void PrepareLayout(const std::vector<ScreenEntity>& entities) {
+    int max_l = 0, max_p = 0, max_s = 0;
+    int n = min((int)entities.size(), cnt_rows);
+    for (int i = 0; i < n; ++i) {
+      max_l = max(max_l, MeasureLeftSlotWidth(entities[i].right_txt));
+      max_p = max(max_p, MeasurePrimaryCountdownWidth(entities[i].left_txt));
+      max_s = max(max_s, MeasureSecondaryCountdownWidth(entities[i].secondary_txt));
+    }
+    SetMaxNameTextWidth_px(max_l);
+    SetMaxCountdownWidths_px(max_p, max_s);
+  }
+
+  void SetRow(const ScreenEntity& monitor, int idx_row) {
+    if (idx_row >= cnt_rows) return;
+
+    int left_w = MeasureLeftSlotWidth(monitor.right_txt);
+    SetMaxNameTextWidth_px(left_w);
+
+    int pri_w = MeasurePrimaryCountdownWidth(monitor.left_txt);
+    int sec_w = MeasureSecondaryCountdownWidth(monitor.secondary_txt);
+    SetMaxCountdownWidths_px(pri_w, sec_w);
+
+    DrawLeftSlot(monitor.right_txt, idx_row);
+    DrawRightSlot(monitor.left_txt, monitor.secondary_txt, idx_row);
     DrawMiddleText(monitor.lines, idx_row);
-
-    // Draw Separet Lines
     drawLines();
   }
+
   bool IsEnoughSpaceForMiddleText(const String& str) {
-    const GFXfont* p_font = &FreeSansBold12pt7b;
-    return GetMinTextSprite_px() >= CalculateFontWidth_px(p_font, str);
+    return GetMinTextSprite_px() >= sp_mid.textWidth(str);
   }
 
-
-  void PrintCordDebug() {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-    // Print the contents of the vectors
-    for (int i = 0; i < vec_scrolls_coords.size(); i++) {
-      Serial.print("[");
-      for (int j = 0; j < vec_scrolls_coords[i].size(); j++) {
-        Serial.print(vec_scrolls_coords[i][j]);
-        if (j != vec_scrolls_coords[i].size() - 1) {
-          Serial.print(", ");
-        }
-      }
-      Serial.print("]");
+  // Preserves real German ÄÖÜäöüß and replaces standalone "U" transfer markers with
+  // the monochrome Vienna U-Bahn cube glyph (WL_UBAHN_UTF8).
+  static String FormatViennaText(String input) {
+    input.replace(" U,", " " WL_UBAHN_UTF8 ",");
+    input.replace(" U ", " " WL_UBAHN_UTF8 " ");
+    input.replace(", U ", ", " WL_UBAHN_UTF8 " ");
+    if (input.endsWith(" U")) {
+      input = input.substring(0, input.length() - 2) + " " WL_UBAHN_UTF8;
     }
-
-    for (int i = 0; i < vec_init_scrolls_coords.size(); i++) {
-      Serial.print("[");
-      for (int j = 0; j < vec_init_scrolls_coords[i].size(); j++) {
-        Serial.print(vec_init_scrolls_coords[i][j]);
-        if (j != vec_init_scrolls_coords[i].size() - 1) {
-          Serial.print(", ");
-        }
-      }
-      Serial.print("]");
+    if (input.startsWith("U ")) {
+      input = String(WL_UBAHN_UTF8) + " " + input.substring(2);
     }
-    Serial.println("");
-#endif
-  }
-
-  /**
-     * @brief Converts a single German string to Latin alphabet.
-     *
-     * This function takes a single German string and converts it from German
-     * characters (e.g., ä, Ä, ö, Ö, ü, Ü, ß) to their Latin alphabet equivalents
-     * (a, A, o, O, u, U, s).
-     *
-     * @param input The German string to be converted.
-     *
-     * @return The converted string in Latin alphabet.
-     */
-  static String ConvertGermanToLatin(String input) {
-    // TODO: optimize it.
-    input.replace("ä", "a");
-    input.replace("Ä", "A");
-    input.replace("ö", "o");
-    input.replace("Ö", "O");
-    input.replace("ü", "u");
-    input.replace("Ü", "U");
-    input.replace("ß", "ss");
     return input;
   }
 
+  int GetMinTextSprite_px() const { return px_min_text_sprite; }
 
-  int GetMinTextSprite_px() {
-    return px_min_text_sprite;
-  }
-
-private:
-  /**
-     * @brief Converts a vector of German strings to Latin alphabet.
-     *
-     * Takes a vector of German strings and converts each string from
-     * German characters (e.g., ä, Ä, ö, Ö, ü, Ü, ß) to their Latin alphabet
-     * equivalents (a, A, o, O, u, U, s). The converted strings are then returned
-     * in a new vector.
-     *
-     * @param vecGerman A vector of German strings to be converted.
-     *
-     * @return A vector of strings in Latin alphabet.
-     */
-  std::vector<String> ConvertGermanToLatin(
-    const std::vector<String>& vecGerman) {
-    std::vector<String> output;
-    for (auto& str : vecGerman) {
-      output.push_back(ConvertGermanToLatin(str));
-      // Serial.println(ConvertGermanToLatin(str));
-    }
-    return output;
-  }
-
-
-private:
-  /**
-     * @brief Draws the countdown text on the screen for a specific idx_row.
-     *
-     * @param countdown The countdown text to be displayed.
-     * @param idx_row The idx_row index where the countdown text should be drawn.
-     * @param p_font The pointer to the p_font to be used for rendering the text.
-     */
-  void DrawCountdown(const String& countdown, int idx_row,
-                     const GFXfont* pFont) const {
-    int px_font_width = CalculateFontWidth_px(pFont, countdown);
-
-    int px_dx_countdown_margin = tft.width() - px_font_width - px_margin;
-
-    DrawTextOnSprite(countdown, idx_row, px_dx_countdown_margin, 0, pFont,
-                     GetMaxCountdownTextWidth_px());
-  }
-
-
-  /**
-     * @brief Draws the name text on the screen for a specific idx_row.
-     *
-     * @param name The name text to be displayed.
-     * @param idx_row The idx_row index where the name text should be drawn.
-     * @param p_font The pointer to the p_font to be used for rendering the text.
-     */
-  void DrawName(const String& name, int row, const GFXfont* pFont) const {
-    int dxNameMargin_px = px_margin;
-    DrawTextOnSprite(name, row, dxNameMargin_px, 0, pFont,
-                     GetMaxNameTextWidth_px());
-  }
-
-
-  /**
-     * @brief Sets and draws the middle lines and text content for a specific
-     * idx_row on the screen.
-     *
-     * @param vec_text_lines The vector of text lines to be displayed in the
-     * idx_row.
-     * @param idx_row The idx_row index where the text content should be set and
-     * drawn.
-     */
-  void DrawMiddleText(const std::vector<String>& vec_text_lines, int idx_row) {
-
-    const GFXfont* p_font = &FreeSansBold12pt7b;
-
-    // Calculate dimensions
-    auto& vec_scroll_cord = vec_scrolls_coords[idx_row];
-    auto& is_init_cords = vec_init_scrolls_coords[idx_row];
-    int px_width_countdown = GetMaxCountdownTextWidth_px();
-    int px_width_stopcode = GetMaxNameTextWidth_px();
-    int px_height_font = CalculatefontHeight_px(p_font);
-    // Minus two margins for name and two margins for countdown
-    // 4 is count margin around Coundown and Stop code
-    int px_width =
-      tft.width() - px_width_countdown - px_width_stopcode - px_margin * 4;
-
-    SetMinTextSprite_px(px_width);
-
-    // Create and configure sprite
-    TFT_eSprite sprite(&tft);
-    sprite.createSprite(px_width, px_height_font);
-    // sprite.setTextSize(0);
-
-    int cnt_lines_actual = static_cast<int>(vec_text_lines.size());
-    for (int i = 0; i < std::min(cnt_lines_in_row, cnt_lines_actual); ++i) {
-      int px_height_full = static_cast<double>(tft.height() / cnt_rows);
-      int dy = CalculateLineDistance_px(px_height_full, px_margin_lines,
-                                        px_height_font, cnt_lines_in_row, i);
-      int px_full_string =
-        CalculateFontWidth_px(p_font, vec_text_lines[i].c_str());
-
-      // Reset to the right edge of the screen
-      if (vec_scroll_cord[i] < (px_full_string * -1)) {
-        vec_scroll_cord[i] = sprite.width();
-      }
-
-
-      if (px_full_string > px_width) {
-        //scroll text 2 is mean px per frame
-        vec_scroll_cord[i] -= global_settings.px_scrool_per_frame;
-        if (!is_init_cords[i] && i > 0 && vec_text_lines[i].length()) {
-          // Scroll if text is bigger than available space
-          vec_scroll_cord[i] = sprite.width();
-          is_init_cords[i] = true;
-        }
-      } else if (px_full_string < vec_scroll_cord[i]) {
-        // reset sscrolls cord
-        vec_scroll_cord[i] = 0;
-        is_init_cords[i] = false;
-      }
-
-      // Draw text on the sprite
-      sprite.setTextColor(TFT_TEXT);
-      sprite.fillSprite(TFT_BG);
-      sprite.setFreeFont(p_font);
-      sprite.drawString(vec_text_lines[i].c_str(), vec_scroll_cord[i], 0);
-
-      // Push sprite to display
-      int x_cord = px_margin + px_margin + px_width_stopcode;
-      int y_cord = dy + ((tft.height() / cnt_rows) * idx_row);
-      sprite.pushSprite(x_cord, y_cord);
-    }
-    sprite.deleteSprite();
-  }
-
-
-  /**
-     * @brief Draws text on a sprite and pushes it to the screen at the specified
-     * coordinates.
-     *
-     * @param text The text to be drawn on the sprite.
-     * @param idx_row The idx_row index where the text should be displayed.
-     * @param x The X-coordinate where the text should be drawn.
-     * @param y The Y-coordinate where the text should be drawn.
-     * @param p_font The pointer to the p_font to be used for rendering the text.
-     */
-  void DrawTextOnSprite(const String& text, int idx_row, int x, int y,
-                        const GFXfont* p_font, int px_max_width) const {
-    const int px_width_sprite = CalculateFontWidth_px(p_font, text);
-    const int px_height_font = CalculatefontHeight_px(p_font);
-    const int px_height_full = tft.height() / cnt_rows;
-    const int dy =
-      CalculateLineDistance_px(px_height_full, 0, px_height_font, 1, 0);
-
-    TFT_eSprite sprite(&tft);
-    TFT_eSprite bg_left_sprite(&tft);
-    TFT_eSprite bg_right_sprite(&tft);
-    // TFT_eSprite bg_sprite(&tft);  // Separate sprite for squares
-
-    // Set background colors based on DEBUG mode
-    uint16_t color_left, color_middle, color_right;
-    //#define DEBUG_DrawTextOnSprite
-#ifdef DEBUG_DrawTextOnSprite
-    leftColor = TFT_GREEN;
-    middleColor = TFT_RED;
-    rightColor = TFT_BLUE;
-#else
-    color_left = color_middle = color_right = TFT_BG;
-#endif
-
-    // Special symbols that draw manualy
-    bool drawTopRightSquare = text == String("◱");
-    bool drawBottomLeftSquare = text == String("◳");
-
-    if (drawTopRightSquare || drawBottomLeftSquare) {
-      sprite.createSprite(px_height_font, px_height_font);
-      sprite.fillSprite(color_middle);
-      int px_sqaure_size = (px_height_font / 2) - 6;
-      if (drawTopRightSquare) {
-        // down left
-        sprite.fillRect(px_height_font / 2, 0, px_sqaure_size, px_sqaure_size,
-                        TFT_YELLOW);
-        // up right
-        sprite.fillRect(0, px_height_font / 2, px_sqaure_size, px_sqaure_size,
-                        TFT_YELLOW);
-      } else if (drawBottomLeftSquare) {
-        // left up
-        sprite.fillRect(0, 0, px_sqaure_size, px_sqaure_size, TFT_YELLOW);
-        // down right
-        sprite.fillRect(px_height_font / 2, px_height_font / 2, px_sqaure_size,
-                        px_sqaure_size, TFT_YELLOW);
-      }
-
-    } else {
-      sprite.createSprite(px_width_sprite, px_height_font);
-      sprite.fillSprite(color_middle);
-      sprite.setTextColor(TFT_TEXT);
-      sprite.setFreeFont(p_font);
-      sprite.drawString(text, 0, 0);
-    }
-    // if (px_width_sprite < px_max_width) {
-    //  Create and display left background sprite
-    bg_left_sprite.createSprite(px_max_width - px_width_sprite, px_height_font);
-    bg_left_sprite.fillSprite(color_left);
-    int bg_left_x_cord = x - (px_max_width - px_width_sprite);
-    int bg_left_y_cord = y + dy + (px_height_full * idx_row);
-    bg_left_sprite.pushSprite(bg_left_x_cord, bg_left_y_cord);
-    bg_left_sprite.deleteSprite();
-
-    // Create and display right background sprite
-    const int bg_right_x = x + px_width_sprite;
-    const int bg_right_width = px_max_width - px_width_sprite;
-    bg_right_sprite.createSprite(bg_right_width, px_height_font);
-    bg_right_sprite.fillSprite(color_right);
-    bg_right_sprite.pushSprite(bg_right_x, y + dy + (px_height_full * idx_row));
-    bg_right_sprite.deleteSprite();
-    //}
-
-    // Create and display text sprite
-    /*sprite.createSprite(px_width_sprite, px_height_font);
-            sprite.fillSprite(color_middle);
-            sprite.setTextColor(TFT_TEXT);
-            sprite.setFreeFont(p_font);
-            sprite.drawString(text, 0, 0);*/
-    sprite.pushSprite(x, y + dy + (px_height_full * idx_row));
-    sprite.deleteSprite();
-  }
-
-
-  /**
-     * @brief Draws separator lines between rows on the screen.
-     */
-  void drawLines() const {
-    // Create a TFT_eSprite for drawing separator lines
-    TFT_eSprite lines_separator(&tft);
-    // Create a N-pixel tall sprite
-    lines_separator.createSprite(tft.width(), px_separate_line_height);
-
-    for (int i = 1; i < cnt_rows; ++i) {
-      int px_height_and_sprite = (tft.height() - (px_separate_line_height * i));
-      int y_cord = px_height_and_sprite / cnt_rows * i;
-      // Clear the sprite and draw a horizontal line
-      lines_separator.fillSprite(TFT_BLACK);
-      lines_separator.drawFastHLine(0, 0, tft.width(), TFT_BLACK);
-
-      // Push the sprite to display at the specified Y-coordinate
-      lines_separator.pushSprite(0, y_cord);
-    }
-    // Delete the sprite to free up memory
-    lines_separator.deleteSprite();
-  }
-
-
-  /**
-     * @brief Sets the maximum px_width of the name text in pixels.
-     *
-     * @param px_w Width of the name text in pixels to compare with the current
-     * maximum.
-     */
-  void SetMaxNameTextWidth_px(int px_w) {
-    if (px_w > px_max_width_name_text) {
-      px_max_width_name_text = px_w;
-      tft.fillScreen(TFT_BG);
-    }
-  }
-
-
-  /**
-     * @brief Sets the maximum px_width of the countdown text in pixels.
-     *
-     * @param px_w The px_width of the countdown text in pixels to compare with
-     * the current maximum.
-     */
-  void SetMaxCountdownTextWidth_px(int px_w) {
-    if (px_w > px_max_width_countdown_text) {
-      px_max_width_countdown_text = px_w;
-      tft.fillScreen(TFT_BG);
-    }
-  }
-
-
-  /**
-     * @brief Gets the maximum px_width of the countdown text in pixels.
-     *
-     * @return The maximum px_width of the countdown text in pixels.
-     */
-  int GetMaxCountdownTextWidth_px() const {
-    return px_max_width_countdown_text;
-  }
-
-
-  /**
-     * @brief Gets the maximum px_width of the name text in pixels.
-     *
-     * @return The maximum px_width of the name text in pixels.
-     */
-  int GetMaxNameTextWidth_px() const {
-    return px_max_width_name_text;
-  }
-
-
-  /**
-     * @brief Calculates the coordinate position of a line based on the specified
-     * parameters.
-     *
-     * @param bodyLength The total length of the body where lines are positioned.
-     * @param segmentMargin The margin between segments.
-     * @param segmentLength The length of each segment.
-     * @param segmentCount The total number of segments.
-     * @param n The index of the line.
-     *
-     * @return The Coordinate position of the line.
-     */
-  int CalculateLineDistance_px(double bodyLength, double segmentMargin,
-                               double segmentLength, int segmentCount,
-                               int n) const {
-    // Calculate the length occupied by segments
-    double segmentsLength = segmentCount * segmentLength;
-
-    // Calculate the length occupied by margins
-    double marginsLength = (segmentCount - 1) * segmentMargin;
-
-    // Add the lengths to get the total
-    double totalSegmentsLength = segmentsLength + marginsLength;
-
-    // Calculate the distance from the beginning of the body to the first line
-    double x_firstLine = (bodyLength - totalSegmentsLength) / 2;
-
-    // Calculate the final position based on the first line and segment spacing
-    double finalPosition = x_firstLine + (n * (segmentLength + segmentMargin));
-
-    // Convert the final position to an integer and return it
-    return static_cast<int>(finalPosition);
-  }
-
-
-  /**
-     * @brief Calculates the px_width of a text string using the specified p_font.
-     *
-     * @param p_font The p_font used for rendering the text.
-     * @param str The text string to calculate the px_width for.
-     *
-     * @return The px_width of the text string in pixels.
-     */
-  int CalculateFontWidth_px(const GFXfont* p_font, const String& str) const {
-    // This symbol not exist in p_font this squares draw manuany
-    // In squeres Width == Height
-    if (str == String("◱") || str == String("◳")) {
-      return CalculatefontHeight_px(p_font);  // height == px_width in square
-    }
-
-    TFT_eSprite Calculator = TFT_eSprite(&tft);
-    Calculator.setFreeFont(p_font);
-    int px_w = Calculator.textWidth(str);
-    Calculator.deleteSprite();
-    return px_w;
-  }
-
-
-  /**
-     * @brief Calculates the height of the text when rendered using the specified
-     * p_font.
-     *
-     * This function creates a temporary sprite, sets the provided p_font, and
-     * then retrieves the p_font height.
-     *
-     * @param p_font The p_font used for rendering the text.
-     *
-     * @return The height of the text when rendered with the specified p_font in
-     * pixels.
-     */
-  int CalculatefontHeight_px(const GFXfont* p_font) const {
-    // Getter V1
-    // TFT_eSprite Calculator = TFT_eSprite(&tft);
-    // Calculator.createSprite(tft.px_width() * 8, tft.height());
-    // Calculator.setFreeFont(p_font);
-    // return Calculator.px_height_font();
-
-    // Getter V2
-    // Check if the height has already been calculated for this p_font
-    auto it = font_height_cache.find(p_font);
-    if (it != font_height_cache.end()) {
-      //   If yes, return the stored value
-      return it->second;
-    }
-
-    const char* t =
-      "abcdefghijklmnopqrstuvwxyz"
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-      "0123456789";
-    TFT_eSprite Calculator = TFT_eSprite(&tft);
-    Calculator.setFreeFont(p_font);
-
-    uint16_t len = strlen(t);
-    uint16_t maxH = 0;
-
-    for (uint16_t i = 0; i < len; i++) {
-      uint16_t unicode = t[i];
-      uint16_t gNum = unicode - p_font->first;
-      if (gNum >= p_font->last) continue;  // Skip undefined characters
-
-      GFXglyph* glyph = &(((GFXglyph*)p_font->glyph))[gNum];
-      uint16_t h = glyph->height;
-
-      if (h > maxH) maxH = h;
-    }
-
-    int height = maxH ? maxH + 1 : 0;
-
-    // Save the calculated value in the cache
-    font_height_cache[p_font] = height;
-
-    return height;
-  }
-
-
-  void SetMinTextSprite_px(int px_min) {
-    // Serial.println(px_min_text_sprite);
-    px_min_text_sprite = min(px_min_text_sprite, px_min);
-  }
-
-
-  ///< The maximum px_width of the name text in pixels.
-  int px_max_width_name_text;
-
-  ///< The maximum px_width of the countdown text in pixels.
-  int px_max_width_countdown_text;
-
-  ///< The px_width bewwen tables.
-  int px_separate_line_height;
-
-  ///< The px_width bewwen tables.
-  int px_margin_lines;
-
-  ///< The number of rows on the screen.
-  int cnt_rows;
-
-  ///< The number of lines of text that can be displayed in each idx_row.
-  int cnt_lines_in_row;
-
-  ///< The margin value for text and components.
-  const int px_margin;
-
-  ///< Coordinates for text scrolling in each idx_row.
-  std::vector<std::vector<int>> vec_scrolls_coords;
-  std::vector<std::vector<bool>> vec_init_scrolls_coords;
-
-  int px_min_text_sprite;
-  mutable std::map<const GFXfont*, int> font_height_cache;
-
-public:
   void FullResetScroll() {
     for (size_t i = 0; i < vec_scrolls_coords.size(); ++i) {
       for (size_t j = 0; j < vec_scrolls_coords[i].size(); ++j) {
         vec_scrolls_coords[i][j] = 0;
-      }
-    }
-
-    for (size_t i = 0; i < vec_init_scrolls_coords.size(); ++i) {
-      for (size_t j = 0; j < vec_init_scrolls_coords[i].size(); ++j) {
         vec_init_scrolls_coords[i][j] = false;
       }
+      last_mid_drawn[i] = "";
     }
   }
-
 
   void SelectiveResetScroll(const std::vector<bool>& isNeedReset) {
-    // printf("\n\n%d %d\n\n ", vec_init_scrolls_coords.size(),
-    // isNeedReset.size());
-    for (size_t i = 0; i < vec_scrolls_coords.size(); ++i) {
-      for (size_t j = 0; j < vec_scrolls_coords[i].size(); ++j) {
-        if (isNeedReset[i]) {
+    for (size_t i = 0; i < vec_scrolls_coords.size() && i < isNeedReset.size(); ++i) {
+      if (isNeedReset[i]) {
+        for (size_t j = 0; j < vec_scrolls_coords[i].size(); ++j) {
           vec_scrolls_coords[i][j] = 0;
-        }
-      }
-    }
-
-    for (size_t i = 0; i < vec_init_scrolls_coords.size(); ++i) {
-      // printf("%d ", isNeedReset[i] ? 1 : 0);
-      for (size_t j = 0; j < vec_init_scrolls_coords[i].size(); ++j) {
-        if (isNeedReset[i]) {
           vec_init_scrolls_coords[i][j] = false;
         }
+        last_mid_drawn[i] = "";
       }
     }
-    // printf("\n\n");
-  }
-};
-
-
-
-class TraficClock {
-public:
-  TraficClock(long ms_perCountdown, long cd_perIterations, long it_perHour)
-    : kMillisecondsPerCountdown(ms_perCountdown),
-      kCountdownsPerIteration(cd_perIterations),
-      kIterationsPerHour(it_perHour) {
-    Reset();
   }
 
 private:
-  const unsigned long kMillisecondsPerCountdown = 5000;
-  const long kCountdownsPerIteration = 2;
-  const long kIterationsPerHour = 2;
-  unsigned long start_time_;
+  int RowHeight() const { return tft.height() / cnt_rows; }
+  int RowTopY(int idx_row) const { return idx_row * RowHeight(); }
+  int SecGapPx() const { return (cnt_rows <= 2) ? 8 : 6; }
 
-
-  unsigned long Milliseconds() const {
-    return millis();
+  int MeasureSmoothWidth(const uint8_t* font, const String& str) const {
+    if (str.isEmpty()) return 0;
+    if (str == String("◱") || str == String("◳")) {
+      return (cnt_rows <= 2) ? 30 : ((cnt_rows == 3) ? 24 : 18);
+    }
+    TFT_eSprite calc(&tft);
+    calc.loadFont(font);
+    int w = calc.textWidth(str);
+    calc.unloadFont();
+    return w;
   }
 
-
-  long GetTotalCountdown() const {
-    unsigned long totalMilliseconds = Milliseconds();
-    return totalMilliseconds / kMillisecondsPerCountdown;
+  int MeasureLeftSlotWidth(const String& name) const {
+    if (name.isEmpty()) return 0;
+    String pill = UBahnPillGlyph(name);
+    if (!pill.isEmpty()) {
+      return MeasureSmoothWidth(GetPrimaryFont(), pill);
+    }
+    String main_part, suf_part;
+    if (SplitLinePrefixSuffix(name, main_part, suf_part)) {
+      return MeasureSmoothWidth(GetPrimaryFont(), main_part)
+             + MeasureSmoothWidth(GetSuffixFont(), suf_part) + 1;
+    }
+    return MeasureSmoothWidth(GetPrimaryFont(), name);
   }
 
-
-  long GetTotalIteration() const {
-    return GetTotalCountdown() / kCountdownsPerIteration;
+  int MeasurePrimaryCountdownWidth(const String& pri) const {
+    return pri.isEmpty() ? 0 : MeasureSmoothWidth(GetPrimaryFont(), pri);
   }
 
-
-public:
-  void Reset() {
-    start_time_ = millis();
+  int MeasureSecondaryCountdownWidth(const String& sec) const {
+    return sec.isEmpty() ? 0 : MeasureSmoothWidth(GetSecondaryFont(), sec);
   }
 
+  void DrawLeftSlot(const String& name, int idx_row) {
+    String cache_key = name + "|" + String(px_max_width_name_text);
+    if (last_left_drawn[idx_row] == cache_key) return;
+    last_left_drawn[idx_row] = cache_key;
 
-  long GetCountdown() const {
-    long seconds = GetTotalCountdown() % kCountdownsPerIteration;
-    return seconds;
+    int slot_w = max(1, px_max_width_name_text);
+    int slot_h = max(1, RowHeight() - px_separate_line_height);
+    int row_y = RowTopY(idx_row);
+
+    TFT_eSprite sprite(&tft);
+    sprite.createSprite(slot_w, slot_h);
+    sprite.setTextWrap(false, false);
+    sprite.fillSprite(TFT_BG);
+
+    if (!name.isEmpty()) {
+      String main_part, suf_part;
+      String pill = UBahnPillGlyph(name);
+      if (!pill.isEmpty()) {
+        // Baked monochrome Vienna U-Bahn pill (U1-U6): LED dot-matrix in LED mode, smooth in Glatt mode
+        sprite.loadFont(GetPrimaryFont());
+        int fh = sprite.fontHeight();
+        int ty = (slot_h - fh) / 2;
+        sprite.setTextColor(TFT_TEXT, TFT_BG);
+        sprite.drawString(pill, 0, ty);
+        sprite.unloadFont();
+      } else if (SplitLinePrefixSuffix(name, main_part, suf_part)) {
+        // Authentic Vienna bus style (e.g. "13A"): tall digits + shorter suffix on baseline
+        sprite.loadFont(GetPrimaryFont());
+        int pri_asc = sprite.gFont.ascent;
+        int pri_h = sprite.fontHeight();
+        int pri_y = (slot_h - pri_h) / 2;
+        int base_y = pri_y + pri_asc;
+        sprite.setTextColor(TFT_TEXT, TFT_BG);
+        sprite.drawString(main_part, 0, pri_y);
+        int main_w = sprite.textWidth(main_part);
+        sprite.unloadFont();
+
+        sprite.loadFont(GetSuffixFont());
+        int suf_asc = sprite.gFont.ascent;
+        int suf_y = base_y - suf_asc;
+        sprite.setTextColor(TFT_TEXT, TFT_BG);
+        sprite.drawString(suf_part, main_w + 1, suf_y);
+        sprite.unloadFont();
+      } else {
+        sprite.loadFont(GetPrimaryFont());
+        int fh = sprite.fontHeight();
+        int ty = (slot_h - fh) / 2;
+        sprite.setTextColor(TFT_TEXT, TFT_BG);
+        sprite.drawString(name, 0, ty);
+        sprite.unloadFont();
+      }
+    }
+
+    sprite.pushSprite(px_margin, row_y);
+    sprite.deleteSprite();
   }
 
+  void DrawRightSlot(const String& pri, const String& sec, int idx_row) {
+    String cache_key = pri + "|" + sec + "|" + String(px_max_width_pri_cd) + "|" + String(px_max_width_sec_cd);
+    if (last_right_drawn[idx_row] == cache_key) return;
+    last_right_drawn[idx_row] = cache_key;
 
-  long GetIteration() const {
-    long iterations = GetTotalIteration() % kIterationsPerHour;
-    return iterations;
+    int slot_w = max(1, GetMaxCountdownTextWidth_px());
+    int slot_h = max(1, RowHeight() - px_separate_line_height);
+    int row_y = RowTopY(idx_row);
+
+    TFT_eSprite sprite(&tft);
+    sprite.createSprite(slot_w, slot_h);
+    sprite.setTextWrap(false, false);
+    sprite.fillSprite(TFT_BG);
+
+    // Measure primary baseline first so secondary aligns cleanly to the same baseline
+    sprite.loadFont(GetPrimaryFont());
+    int pri_asc = sprite.gFont.ascent;
+    int pri_h = sprite.fontHeight();
+    int pri_y = (slot_h - pri_h) / 2;
+    int base_y = pri_y + pri_asc;
+    sprite.unloadFont();
+
+    // Shared center spine between Column 1 (right-aligned) and Column 2 (left-aligned)
+    int pri_right_edge = (px_max_width_sec_cd > 0)
+                           ? max(0, slot_w - px_max_width_sec_cd - SecGapPx())
+                           : slot_w;
+
+    // Column 2 (right of spine): secondary countdown, left-aligned to shared spine
+    if (!sec.isEmpty()) {
+      sprite.loadFont(GetSecondaryFont());
+      int sec_asc = sprite.gFont.ascent;
+      int sec_x = pri_right_edge + SecGapPx();
+      int sec_y = base_y - sec_asc;
+      sprite.setTextColor(DimColor565(TFT_TEXT, 58), TFT_BG);
+      sprite.drawString(sec, sec_x, sec_y);
+      sprite.unloadFont();
+    }
+
+    // Column 1 (left of spine): primary countdown (or arrival square), right-aligned to shared spine
+    if (!pri.isEmpty()) {
+      bool sq1 = (pri == String("◱"));
+      bool sq2 = (pri == String("◳"));
+      if (sq1 || sq2) {
+        int box = (cnt_rows <= 2) ? 30 : ((cnt_rows == 3) ? 24 : 18);
+        int bx = max(0, pri_right_edge - box);
+        int by = (slot_h - box) / 2;
+        int sq = max(4, (box / 2) - 2);
+        if (sq1) {
+          sprite.fillRect(bx + box / 2 + 1, by, sq, sq, TFT_TEXT);
+          sprite.fillRect(bx, by + box / 2 + 1, sq, sq, TFT_TEXT);
+        } else {
+          sprite.fillRect(bx, by, sq, sq, TFT_TEXT);
+          sprite.fillRect(bx + box / 2 + 1, by + box / 2 + 1, sq, sq, TFT_TEXT);
+        }
+      } else {
+        sprite.loadFont(GetPrimaryFont());
+        int pri_w = sprite.textWidth(pri);
+        int pri_x = max(0, pri_right_edge - pri_w);
+        sprite.setTextColor(TFT_TEXT, TFT_BG);
+        sprite.drawString(pri, pri_x, pri_y);
+        sprite.unloadFont();
+      }
+    }
+
+    sprite.pushSprite(tft.width() - px_margin - slot_w, row_y);
+    sprite.deleteSprite();
   }
 
+  void DrawMiddleText(const std::vector<String>& vec_text_lines, int idx_row) {
+    auto& vec_scroll_cord = vec_scrolls_coords[idx_row];
+    auto& is_init_cords = vec_init_scrolls_coords[idx_row];
+    int px_width_countdown = GetMaxCountdownTextWidth_px();
+    int px_width_stopcode = GetMaxNameTextWidth_px();
+    int gap = 10;
+    int px_width = tft.width() - px_width_countdown - px_width_stopcode - px_margin * 2 - gap * 2;
+    if (px_width < 20) px_width = 20;
 
-  long GetFullCycle() const {
-    long cycle = GetTotalIteration() / kIterationsPerHour;
-    return cycle;
+    SetMinTextSprite_px(px_width);
+
+    std::vector<String> visible_lines;
+    for (int i = 0; i < min(cnt_lines_in_row, (int)vec_text_lines.size()); ++i) {
+      if (!vec_text_lines[i].isEmpty()) visible_lines.push_back(vec_text_lines[i]);
+    }
+
+    int slot_h = max(1, RowHeight() - px_separate_line_height);
+    int x_cord = px_margin + px_width_stopcode + gap;
+    int row_y = RowTopY(idx_row);
+
+    // Check if any visible line needs scrolling; if static and already drawn, skip!
+    bool any_scroll = false;
+    String static_key = String(px_width) + "|";
+    for (size_t i = 0; i < visible_lines.size(); ++i) {
+      static_key += visible_lines[i] + "\n";
+      if (sp_mid.textWidth(visible_lines[i]) > px_width) any_scroll = true;
+    }
+    if (!any_scroll && last_mid_drawn[idx_row] == static_key) return;
+    last_mid_drawn[idx_row] = any_scroll ? "" : static_key;
+
+    // Resize reusable middle sprite only when dimensions change (zero per-frame malloc!)
+    if (sp_mid_w != px_width || sp_mid_h != slot_h) {
+      sp_mid.deleteSprite();
+      sp_mid.createSprite(px_width, slot_h);
+      sp_mid.setTextWrap(false, false);
+      sp_mid_w = px_width;
+      sp_mid_h = slot_h;
+    }
+
+    sp_mid.setTextWrap(false, false);
+    sp_mid.fillSprite(TFT_BG);
+    sp_mid.setTextColor(TFT_TEXT, TFT_BG);
+
+    int active_cnt = (int)visible_lines.size();
+    for (int i = 0; i < active_cnt; ++i) {
+      int dy = CalculateLineDistance_px(slot_h, px_margin_lines, mid_font_h, active_cnt, i);
+      int px_full_string = sp_mid.textWidth(visible_lines[i]);
+
+      if (vec_scroll_cord[i] < (px_full_string * -1)) {
+        vec_scroll_cord[i] = px_width;
+      }
+
+      if (px_full_string > px_width) {
+        vec_scroll_cord[i] -= global_settings.px_scrool_per_frame;
+        if (!is_init_cords[i] && i > 0 && visible_lines[i].length()) {
+          vec_scroll_cord[i] = px_width;
+          is_init_cords[i] = true;
+        }
+      } else {
+        vec_scroll_cord[i] = 0;
+        is_init_cords[i] = false;
+      }
+
+      sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+    }
+
+    sp_mid.pushSprite(x_cord, row_y);
   }
 
-
-  void PrintTime() const {
-#if 1
-    Serial.print("Time: ");
-    Serial.print(GetFullCycle());
-    Serial.print(":");
-    Serial.print(GetIteration());
-    Serial.print(":");
-    Serial.print(GetCountdown());
-    Serial.print(".");
-    Serial.println(Milliseconds());
-#endif
+  void drawLines() const {
+    if (cnt_rows <= 1) return;
+    int row_h = RowHeight();
+    for (int i = 1; i < cnt_rows; ++i) {
+      int y_cord = i * row_h - px_separate_line_height;
+      tft.fillRect(0, y_cord, tft.width(), px_separate_line_height, TFT_BLACK);
+    }
   }
+
+  void SetMaxNameTextWidth_px(int px_w) {
+    if (px_w > px_max_width_name_text) {
+      px_max_width_name_text = px_w;
+      tft.fillScreen(TFT_BG);
+      for (int i = 0; i < cnt_rows; ++i) {
+        last_left_drawn[i] = "";
+        last_right_drawn[i] = "";
+        last_mid_drawn[i] = "";
+      }
+    }
+  }
+
+  void SetMaxCountdownWidths_px(int pri_w, int sec_w) {
+    bool changed = false;
+    if (pri_w > px_max_width_pri_cd) {
+      px_max_width_pri_cd = pri_w;
+      changed = true;
+    }
+    if (sec_w > px_max_width_sec_cd) {
+      px_max_width_sec_cd = sec_w;
+      changed = true;
+    }
+    if (changed) {
+      tft.fillScreen(TFT_BG);
+      for (int i = 0; i < cnt_rows; ++i) {
+        last_left_drawn[i] = "";
+        last_right_drawn[i] = "";
+        last_mid_drawn[i] = "";
+      }
+    }
+  }
+
+  int GetMaxCountdownTextWidth_px() const {
+    if (px_max_width_pri_cd <= 0 && px_max_width_sec_cd <= 0) return 0;
+    int w = px_max_width_pri_cd;
+    if (px_max_width_sec_cd > 0) {
+      if (w > 0) w += SecGapPx();
+      w += px_max_width_sec_cd;
+    }
+    return w;
+  }
+  int GetMaxNameTextWidth_px() const { return px_max_width_name_text; }
+
+  int CalculateLineDistance_px(double bodyLength, double segmentMargin,
+                               double segmentLength, int segmentCount, int n) const {
+    double total = segmentCount * segmentLength + (segmentCount - 1) * segmentMargin;
+    double first = (bodyLength - total) / 2.0;
+    return static_cast<int>(first + n * (segmentLength + segmentMargin));
+  }
+
+  void SetMinTextSprite_px(int px_min) { px_min_text_sprite = min(px_min_text_sprite, px_min); }
+
+  TFT_eSprite sp_mid;
+  int sp_mid_w;
+  int sp_mid_h;
+  bool use_smooth;
+  int mid_font_h;
+  int px_max_width_name_text;
+  int px_max_width_pri_cd;
+  int px_max_width_sec_cd;
+  int px_separate_line_height;
+  int px_margin_lines;
+  int cnt_rows;
+  int cnt_lines_in_row;
+  const int px_margin;
+  std::vector<std::vector<int>> vec_scrolls_coords;
+  std::vector<std::vector<bool>> vec_init_scrolls_coords;
+  std::vector<String> last_left_drawn;
+  std::vector<String> last_right_drawn;
+  std::vector<String> last_mid_drawn;
+  int px_min_text_sprite;
 };
 
+
+/**
+ * @brief Fixed-slot departure manager: 1 row per selected (stop, line) in user order,
+ *        showing next + following countdowns on each row (or expanding when only 1 line).
+ */
 class TraficManager {
 public:
   TraficManager()
-    : shift_cnt(0), coundown_idx(0), p_trafic_clock(nullptr) {}
+    : page_index(0), last_page_switch_ms(0), showing_status(false) {}
 
+  void update(const std::vector<DepartureItem>& raw_departures) {
+    const Config& cfg = global_settings.GetConfig();
+    std::vector<SelectedEntry> entries = ParseSelectedEntries(cfg.GetLinesRblAsString());
+    if (entries.size() > 4) entries.resize(4);
 
-  ~TraficManager() {
-    delete p_trafic_clock;
-  }
+    std::vector<RouteSlot> slots;
+    bool any_real_departure = false;
 
+    for (const auto& entry : entries) {
+      // Collect matching departures for this selected entry
+      std::map<String, std::vector<DepartureItem>> by_line;
+      String want_line = entry.line;
+      want_line.toUpperCase();
+      String fallback_towards = "";
 
-  // Block 1: Update Traffic Data
-  void update(const std::vector<Monitor>& vec) {
-    //shift_cnt = 0;
-    prev_iterations = 0;
-    //SmartWatch sm(__FUNCTION__);
+      for (const auto& dep : raw_departures) {
+        if (dep.rbl > 0 && dep.rbl != entry.rbl) continue;
+        String dep_line = dep.name;
+        dep_line.toUpperCase();
+        if (!want_line.isEmpty() && dep_line != want_line) continue;
+        if (fallback_towards.isEmpty() && !dep.towards.isEmpty()) fallback_towards = dep.towards;
+        if (entry.min_minutes > 0 && dep.countdown < entry.min_minutes) continue;
+        by_line[dep.name].push_back(dep);
+      }
 
-    if (p_trafic_clock) {
-      p_trafic_clock->Reset();
-      const int& cnt_lines = global_settings.GetConfig().GetLinesCountAsInt();
-      const int trafic_set_size = static_cast<int>(all_trafic_set.size());
-      int rows_in_screen_cnt = std::min(cnt_lines, trafic_set_size);
-      auto currentTraficSubset =
-        cyclicSubset(all_trafic_set, rows_in_screen_cnt, shift_cnt);
-      auto futureTraficSubset =
-        cyclicSubset(vec, rows_in_screen_cnt, shift_cnt);
+      if (by_line.empty()) {
+        // Keep placeholder row if specific line is temporarily out of service or all filtered
+        if (!entry.line.isEmpty()) {
+          RouteSlot s;
+          s.name = entry.line;
+          s.towards = fallback_towards.isEmpty() ? "--" : fallback_towards;
+          slots.push_back(s);
+        }
+        continue;
+      }
 
-      sortTrafic(currentTraficSubset);
-      sortTrafic(futureTraficSubset);
-
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-
-      Serial.println("updater_");
-#endif
-      SelectiveReset(currentTraficSubset, futureTraficSubset);
+      // Sort lines within an unfiltered RBL by soonest departure
+      std::vector<RouteSlot> entry_slots;
+      for (auto& kv : by_line) {
+        auto& vec = kv.second;
+        std::sort(vec.begin(), vec.end(), [](const DepartureItem& a, const DepartureItem& b) {
+          return a.countdown < b.countdown;
+        });
+        RouteSlot s;
+        s.name = vec[0].name;
+        s.towards = vec[0].towards;
+        s.description = vec[0].description;
+        for (const auto& d : vec) {
+          if (s.countdowns.empty() || s.countdowns.back() != d.countdown) {
+            s.countdowns.push_back(d.countdown);
+          }
+        }
+        if (!s.countdowns.empty()) any_real_departure = true;
+        entry_slots.push_back(s);
+      }
+      std::sort(entry_slots.begin(), entry_slots.end(), [](const RouteSlot& a, const RouteSlot& b) {
+        int ca = a.countdowns.empty() ? 9999 : a.countdowns[0];
+        int cb = b.countdowns.empty() ? 9999 : b.countdowns[0];
+        return ca < cb;
+      });
+      for (const auto& s : entry_slots) slots.push_back(s);
     }
-    all_trafic_set = vec;
+
+    if (!any_real_departure) {
+      slots.clear();
+    }
+    if (slots.size() > 4) {
+      slots.resize(4);
+    }
+
+    const int eff_cnt = constrain((int)slots.size(), 1, 4);
+    std::vector<RouteSlot> old_page = getCurrentPageSlots(eff_cnt);
+    all_slots = slots;
+    page_index = 0;
+
+    std::vector<RouteSlot> new_page = getCurrentPageSlots(eff_cnt);
+    if (p_screen) {
+      std::vector<bool> need_reset(eff_cnt, true);
+      for (int i = 0; i < eff_cnt; ++i) {
+        if (i < (int)old_page.size() && i < (int)new_page.size()
+            && old_page[i].name == new_page[i].name
+            && old_page[i].towards == new_page[i].towards
+            && old_page[i].description == new_page[i].description) {
+          need_reset[i] = false;
+        }
+      }
+      p_screen->SelectiveResetScroll(need_reset);
+    }
   }
 
+  void clearDepartures() {
+    all_slots.clear();
+    page_index = 0;
+  }
 
-  /**
-   * @brief Updates the screen with traffic information.
-   */
   void updateScreen() {
-    if (all_trafic_set.empty()) {
+    if (g_status_message.length() > 0 && all_slots.empty()) {
+      drawStatusScreen(g_status_message);
+      return;
+    }
+    if (all_slots.empty()) {
+      drawStatusScreen("Keine Abfahrten");
       return;
     }
 
-    const int& cnt_lines = global_settings.GetConfig().GetLinesCountAsInt();
-    const int& cnt_countdows = global_settings.cnt_shows_countdows;
-    const int& ms_additional = global_settings.ms_additional_time_for_countdown;
-    const int& ms_full_cycle = global_settings.ms_task_delay_data_update;
+    const Config& cfg = global_settings.GetConfig();
+    const int eff_rows = constrain((int)all_slots.size(), 1, 4);
 
-    const int trafic_set_size = static_cast<int>(all_trafic_set.size());
-    int rows_in_screen_cnt = std::min(cnt_lines, trafic_set_size);
-    auto currentTraficSubset =
-      cyclicSubset(all_trafic_set, rows_in_screen_cnt, shift_cnt);
-
-    sortTrafic(currentTraficSubset);
-
-    if (!p_trafic_clock) {
-      double f_size = static_cast<double>(all_trafic_set.size());
-      double f_sceen_cells = static_cast<double>(cnt_lines);
-
-      long iterations_cnt = static_cast<long>(ceil(f_size / f_sceen_cells));
-
-      long iteration_ms = ms_full_cycle / iterations_cnt;
-      long countdown_ms = iteration_ms / cnt_countdows;
-      p_trafic_clock = new TraficClock(countdown_ms + ms_additional,
-                                       cnt_countdows, iterations_cnt);
-      return;
-    }
-    //p_trafic_clock->PrintTime();
-    if (p_trafic_clock) {
-      // p_trafic_clock->PrintTime();
-      long cur_iterations = p_trafic_clock->GetIteration();
-      coundown_idx = p_trafic_clock->GetCountdown();
-      if (cur_iterations != prev_iterations) {
-        prev_iterations = cur_iterations;
-
-        auto futureSubset = cyclicSubset(all_trafic_set, rows_in_screen_cnt,
-                                         shift_cnt + cnt_lines);
-
-        sortTrafic(futureSubset);
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-        Serial.println("inner_");
-#endif
-        SelectiveReset(currentTraficSubset, futureSubset);
-        shift_cnt += global_settings.GetConfig().GetLinesCountAsInt();
-      }
+    if (!p_screen || p_screen->GetRowCount() != eff_rows) {
+      delete p_screen;
+      p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont());
+      tft.fillScreen(TFT_BG);
+      showing_status = false;
+      g_need_full_redraw = false;
+      last_status_drawn = "";
+    } else if (showing_status || g_need_full_redraw) {
+      tft.fillScreen(TFT_BG);
+      p_screen->ResetLayout();
+      showing_status = false;
+      g_need_full_redraw = false;
+      last_status_drawn = "";
     }
 
-    DrawTraficOnScreen(currentTraficSubset);
-  }
+    int total_pages = max(1, (int)((all_slots.size() + eff_rows - 1) / eff_rows));
 
-
-  /**
-   * @brief Resets the scrolling for monitors that have different descriptions.
-   * @param currentTrafficSubset The current subset of traffic monitors.
-   * @param futureSubset The future subset of traffic monitors.
-   */
-  void SelectiveReset(const std::vector<Monitor>& currentTraficSubset,
-                      const std::vector<Monitor>& futureSubset) {
-    // p_screen->PrintCordDebug();
-    if (currentTraficSubset.size() == futureSubset.size()) {
-      //PrintDegbugMonitors(currentTraficSubset);
-      //PrintDegbugMonitors(futureSubset);
-
-      size_t size = futureSubset.size();
-      std::vector<bool> isNeedReset(size, true);
-      for (size_t i = 0; i < size; ++i) {
-        if (currentTraficSubset[i].description.isEmpty()
-            || futureSubset[i].description.isEmpty()) {
-          isNeedReset[i] = true;
-        } else if (currentTraficSubset[i].description
-                   == futureSubset[i].description) {
-          isNeedReset[i] = false;
-        }
+    if (total_pages > 1) {
+      unsigned long now = millis();
+      if (last_page_switch_ms == 0) {
+        last_page_switch_ms = now;
+      } else if (now - last_page_switch_ms >= (unsigned long)global_settings.ms_page_cycle_interval) {
+        last_page_switch_ms = now;
+        page_index = (page_index + 1) % total_pages;
+        tft.fillScreen(TFT_BG);
+        if (p_screen) p_screen->ResetLayout();
       }
-
-      // update only for difrent names
-      if (currentTraficSubset.size() > 1) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-        for (size_t k = 0; k < isNeedReset.size(); k++) {
-          Serial.print(isNeedReset[k]);
-          Serial.print(" ");
-        }
-        Serial.println("");
-#endif
-        p_screen->SelectiveResetScroll(isNeedReset);
-      }
+    } else {
+      page_index = 0;
     }
 
-    // p_screen->PrintCordDebug();
+    std::vector<RouteSlot> page_items = getCurrentPageSlots(eff_rows);
+    DrawSlotsOnScreen(page_items, eff_rows);
   }
 
-
-  /**
-   * @brief Sorts traffic monitors based on countdown values.
-   * @param v The vector of traffic monitors to be sorted.
-   */
-  void sortTrafic(std::vector<Monitor>& v) {
-    std::sort(v.begin(), v.end(), [](const Monitor& a, const Monitor& b) {
-      return a.countdown < b.countdown;
-    });
-  }
-
-
-  /**
-   * @brief Returns a valid countdown string at the given index.
-   * @param c The vector of countdown values.
-   * @param index The index to retrieve the countdown value from.
-   * @return A valid countdown string.
-   */
-  String GetValidCountdown(const std::vector<int>& c, size_t index) {
-    if (c.empty()) {
-      return String();
+  void drawStatusScreen(const String& msg) {
+    String time_str = GetFormattedTime();
+    String footer = GetHostname() + ".local" + (time_str.length() ? (" · " + time_str) : "");
+    bool full_redraw = (!showing_status || last_status_drawn != msg || g_need_full_redraw);
+    if (full_redraw) {
+      tft.fillScreen(TFT_BG);
+      TFT_eSprite sp(&tft);
+      sp.createSprite(tft.width(), 40);
+      sp.fillSprite(TFT_BG);
+      sp.loadFont(wl_font_22);
+      sp.setTextColor(TFT_TEXT, TFT_BG);
+      sp.setTextDatum(MC_DATUM);
+      sp.drawString(msg, tft.width() / 2, 20);
+      sp.unloadFont();
+      sp.pushSprite(0, tft.height() / 2 - 28);
+      sp.deleteSprite();
+      showing_status = true;
+      g_need_full_redraw = false;
+      last_status_drawn = msg;
+      last_footer_drawn = "";
     }
-
-    size_t best_index = std::min(index, c.size() - 1);
-    return String(c[best_index], DEC);
+    if (last_footer_drawn != footer) {
+      TFT_eSprite sp(&tft);
+      sp.createSprite(tft.width(), 24);
+      sp.fillSprite(TFT_BG);
+      sp.loadFont(wl_font_16);
+      sp.setTextColor(DimColor565(TFT_TEXT, 65), TFT_BG);
+      sp.setTextDatum(MC_DATUM);
+      sp.drawString(footer, tft.width() / 2, 12);
+      sp.unloadFont();
+      sp.pushSprite(0, tft.height() - 28);
+      sp.deleteSprite();
+      last_footer_drawn = footer;
+    }
   }
 
+private:
+  std::vector<RouteSlot> getCurrentPageSlots(int cnt_lines) const {
+    std::vector<RouteSlot> page;
+    if (all_slots.empty()) return page;
+    size_t start = (size_t)page_index * (size_t)cnt_lines;
+    if (start >= all_slots.size()) start = 0;
+    for (size_t i = start; i < all_slots.size() && page.size() < (size_t)cnt_lines; ++i) {
+      page.push_back(all_slots[i]);
+    }
+    return page;
+  }
 
-  /**
-   * @brief Draws traffic information on the screen using the provided data.
-   * @param currentTrafficSubset A vector of Monitor objects representing the
-   *                            current traffic data to display.
-   */
-  void DrawTraficOnScreen(const std::vector<Monitor>& currentTrafficSubset) {
-    // Get the number of lines to display
-    size_t numLines = global_settings.GetConfig().GetLinesCountAsInt();
+  void DrawSlotsOnScreen(const std::vector<RouteSlot>& items, int cnt_lines) {
+    const int sub_rows = p_screen ? p_screen->GetSubLinesPerRow() : 2;
+    std::vector<ScreenEntity> entities;
 
-    // Iterate through each line on the screen
-    std::vector<ScreenEntity> vec_screen_entity;
-    // generate entity
-    for (size_t i = 0; i < numLines; ++i) {
-      ScreenEntity monitor;
-      std::vector<String> clean_str;
-      for (size_t x = 0; x < global_settings.cnt_screen_lines_per_rows; ++x) {
-        clean_str.push_back("");
-        clean_str.push_back("");
-      }
-      //std::vector<String>(global_settings.cnt_screen_lines_per_rows, "");
+    for (int i = 0; i < cnt_lines; ++i) {
+      ScreenEntity row;
+      std::vector<String> clean_str(sub_rows, "");
 
-      // Check if there's at least one monitor in the subset
-      if (!currentTrafficSubset.empty()) {
-        size_t monior_idx = i % currentTrafficSubset.size();
-        // dont heve cyrcular arry
-        if (i > (currentTrafficSubset.size() - 1)
-            && currentTrafficSubset.size() > 1) {
-          break;
-        }
+      if (i < (int)items.size()) {
+        const RouteSlot& slot = items[i];
+        row.right_txt = slot.name;
 
-        const Monitor& currentMonitor = currentTrafficSubset[monior_idx];
-        if (i > currentMonitor.countdown.size() - 1
-            && currentTrafficSubset.size() == 1) {
-          // break if this cyclig getting
-          break;
-        }
-        size_t idx = currentTrafficSubset.size() == 1 ? i : coundown_idx;
-        if (currentTrafficSubset.size() == 1
-            && idx > currentMonitor.countdown.size()) {
-          // break if this single line and countdown for this line cycle
-          break;
-        }
-        // Set the right text
-        monitor.right_txt = currentMonitor.name;
-
-        if (!currentMonitor.countdown.empty()) {
-          if (currentMonitor.countdown[idx] == 0) {
-            if ((millis() / 1000) % 2) {
-              monitor.left_txt = String("◱");
-            } else {
-              monitor.left_txt = String("◳");
-            }
+        if (slot.countdowns.empty()) {
+          row.left_txt = "--";
+        } else {
+          if (slot.countdowns[0] <= 0) {
+            row.left_txt = ((millis() / 1000) % 2) ? String("◱") : String("◳");
           } else {
-            monitor.left_txt = GetValidCountdown(currentMonitor.countdown, idx);
+            row.left_txt = String(slot.countdowns[0], DEC);
           }
-        }
-        // Serial.println("block 2");
-        // Set lines for display
-
-        auto splitted_string = getSplittedStringFromCache(currentMonitor.towards);
-        size_t cnt_sub_rows = min(
-          static_cast<size_t>(global_settings.cnt_screen_lines_per_rows),
-          splitted_string.size());
-        size_t cnt_char_splitted_text = 0;
-        for (size_t j = 0; j < cnt_sub_rows; ++j) {
-          clean_str[j] = splitted_string[j];
-          cnt_char_splitted_text += splitted_string[j].length();
-        }
-        if (!currentMonitor.towards.isEmpty()) {
-          if ((static_cast<float>(cnt_char_splitted_text)
-                 / static_cast<float>(currentMonitor.towards.length())
-               < 0.5)) {
-            // this mean that bigger that half information lossed
-            // not enought space
-            // just get bigger word
-            // not used but if want to slool just add towards
-            String str_max = getMaximumPosibleSingleNoScrollWord(
-              currentMonitor.towards);
-            clean_str[0] = str_max;
-            clean_str[1].clear();
+          if (slot.countdowns.size() >= 2) {
+            row.secondary_txt = String(slot.countdowns[1], DEC);
           }
         }
 
-        // TODO: oprimize it
-        if (currentMonitor.description.length()) {
-          clean_str[1] = currentMonitor.description;
+        if (sub_rows == 1) {
+          String line = slot.towards;
+          if (!slot.description.isEmpty()) line += " - " + slot.description;
+          clean_str[0] = line;
+        } else {
+          auto splitted = getSplittedStringFromCache(slot.towards);
+          size_t cnt_sub = min((size_t)sub_rows, splitted.size());
+          size_t chars_used = 0;
+          for (size_t j = 0; j < cnt_sub; ++j) {
+            clean_str[j] = splitted[j];
+            chars_used += splitted[j].length();
+          }
+          if (!slot.towards.isEmpty() && (float)chars_used / (float)slot.towards.length() < 0.5f) {
+            // Fall back to full scrolling text on row 0 instead of truncating half the name
+            clean_str[0] = slot.towards;
+            if (clean_str.size() > 1) clean_str[1] = "";
+          }
+          if (!slot.description.isEmpty() && clean_str.size() > 1) {
+            clean_str[1] = slot.description;
+          }
         }
       }
-      monitor.lines = clean_str;
-      // Serial.println("block 3");
-      //  Set the idx_row on the screen
-      vec_screen_entity.push_back(monitor);
-      //p_screen->SetRow(monitor, i);
-      // p_screen->PrintCordDebug();
-
-      // Serial.println("roww setted;");
+      row.lines = clean_str;
+      entities.push_back(row);
     }
-    // render entity
-    for (size_t i = 0; i < vec_screen_entity.size(); ++i) {
-      p_screen->SetRow(vec_screen_entity[i], i);
+
+    if (p_screen) p_screen->PrepareLayout(entities);
+    for (size_t i = 0; i < entities.size(); ++i) {
+      p_screen->SetRow(entities[i], (int)i);
     }
   }
 
-  int last_min_size = -1;  // Initialize last_min_size to an invalid value
+  int last_min_size = -1;
   std::map<String, std::vector<String>> SplittedStringCache;
 
-  /**
-   * @brief Retrieves or generates a vector of split strings from a cache.
-   * @param key_string The key string used to retrieve or generate split strings.
-   * @return A vector of split strings either from the cache or generated.
-   */
   std::vector<String> getSplittedStringFromCache(const String& key_string) {
     int min_size = p_screen->GetMinTextSprite_px();
-
     if (last_min_size != min_size) {
-      // Clear the cache if min_size has changed
       SplittedStringCache.clear();
       last_min_size = min_size;
     }
-
-    auto cacheIt = SplittedStringCache.find(key_string);
-    if (cacheIt != SplittedStringCache.end()) {
-      // Found in the cache, return it
-      //Serial.println("return from cache");
-      return cacheIt->second;
-    }
-
-    // Generate and cache the result
-    std::vector<String> generatedStrings = splitToString(key_string);
-    SplittedStringCache[key_string] = generatedStrings;
-    return generatedStrings;
-  }
-  /**
- * Extracts the maximum substring from 'str' that fits the display.
- *
- * @param str The input string to process.
- * @return The maximum substring that fits, or an empty string if too short.
- */
-  String getMaximumPosibleSingleNoScrollWord(const String& str) {
-    String currentWord = "";
-    size_t strLen = str.length();
-    // Preallocate memory to prevent dynamic resizing
-    currentWord.reserve(strLen);
-
-    for (size_t i = 0; i < strLen; i++) {
-      if (p_screen->IsEnoughSpaceForMiddleText(str.substring(0, i))) {
-        currentWord += str[i];
-      } else {
-        break;
-      }
-    }
-
-    if (currentWord.length() >= 2) {
-      // Remove the last character
-      currentWord.remove(currentWord.length() - 2);
-    } else {
-      currentWord = "";  // Handle the case when the string is too short
-    }
-
-    return currentWord;
+    auto it = SplittedStringCache.find(key_string);
+    if (it != SplittedStringCache.end()) return it->second;
+    std::vector<String> res = splitToString(key_string);
+    SplittedStringCache[key_string] = res;
+    return res;
   }
 
-  /**
-     * @brief Splits a string into individual words and stores them in a vector.
-     * @param str The input string to be split.
-     * @param words A vector to store the individual words.
-     */
   void splitStringToWords(const String& str, std::vector<String>& words) {
-    // SmartWatch sm(__FUNCTION__);
     String currentWord = "";
     words.reserve(32);
     for (size_t i = 0; i < str.length(); i++) {
       currentWord += str[i];
-
-      // If the current character is a space or a hyphen
       if (str[i] == ' ' || str[i] == '-') {
-        // Add the current word to the words vector
         if (p_screen->IsEnoughSpaceForMiddleText(currentWord)) {
           words.push_back(currentWord);
         }
         currentWord = "";
       }
     }
-
-    // Add the remaining word if it's not empty
-    if (!currentWord.isEmpty()
-        && p_screen->IsEnoughSpaceForMiddleText(currentWord)) {
+    if (!currentWord.isEmpty() && p_screen->IsEnoughSpaceForMiddleText(currentWord)) {
       words.push_back(currentWord);
     }
   }
 
-  /**
-     * @brief Splits a string into subtexts that fit within one line.
-     * @param input The input string to be split into subtexts.
-     * @return A vector of subtexts that fit within one line.
-     */
   std::vector<String> splitToString(const String& input) {
-    // SmartWatch sm(__FUNCTION__);
     std::vector<String> words;
     splitStringToWords(input, words);
-
-    // Create a list of subtexts
     std::vector<String> subtexts;
     String currentSubtext = "";
 
-    // Add words to the subtexts list as long as they fit in one line
     for (size_t i = 0; i < words.size(); i++) {
       if (p_screen->IsEnoughSpaceForMiddleText(currentSubtext + " " + words[i])) {
         currentSubtext += words[i];
       } else {
-        if (!currentSubtext.isEmpty()) {
-          subtexts.push_back(currentSubtext);
-        }
+        if (!currentSubtext.isEmpty()) subtexts.push_back(currentSubtext);
         currentSubtext = words[i];
       }
     }
-
-    if (!currentSubtext.isEmpty()) {
-      subtexts.push_back(currentSubtext);
-    }
+    if (!currentSubtext.isEmpty()) subtexts.push_back(currentSubtext);
 
     for (size_t i = 0; i < subtexts.size(); i++) {
-      if (!subtexts[i].isEmpty() && (subtexts.size() - 1 != i)) {
-        subtexts[i] = subtexts[i].substring(0, subtexts[i].length() - 1);
+      if (!subtexts[i].isEmpty() && (subtexts.size() - 1 != i) && subtexts[i].endsWith(" ")) {
+        subtexts[i].remove(subtexts[i].length() - 1);
       }
     }
-
     return subtexts;
   }
 
-private:
-  std::vector<Monitor> all_trafic_set;
-  int shift_cnt;
-  int coundown_idx;
-  // unsigned long previousMillisTraficSet;
-  // unsigned long previousMillisCountDown;
-  // const int INTERVAL_UPDATE = global_settings.ms_task_delay_data_update;
-  TraficClock* p_trafic_clock;
-  long prev_iterations = 0;
+  std::vector<RouteSlot> all_slots;
+  int page_index;
+  unsigned long last_page_switch_ms;
+  bool showing_status;
+  String last_status_drawn;
+  String last_footer_drawn;
 };
 
-////////////////////////////Functions////////////////////////////////////////////
 
-
-void PrintDebugMonitor(const Monitor& t) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-  Serial.println("==========");
-  Serial.println("Name: " + t.name);
-
-  // tft.setAddrWindow(10, 20, 100, 80);
-
-  Serial.println("Description: " + t.description);
-  Serial.print("Countdown: ");
-  for (auto& c : t.countdown) {
-    Serial.print(c);
-    Serial.print(", ");
-  }
-  Serial.println();
-  Serial.println("==========");
-#endif
-}
-
+//////////////////////////// Utility & Parsing Functions ////////////////////////////
 
 String FixJsonMistake(String word) {
-  word = Screen::ConvertGermanToLatin(word);
-  // Check if the input string contains spaces
-#if DEBUG_SERIAL_WIEN_MONITOR
-  Serial.println(word);
-#endif
   word.trim();
-  if (word.indexOf('-') == -1
-      && word.indexOf(' ') == -1
-      && word.length() > 1) {
-    for (int i = 0; i < word.length(); i++) {
-      word[i] = tolower(word[i]);  // Convert all letters to lowercase
+  // Wiener Linien API sometimes returns ALL-CAPS single words like "OTTAKRING" or "SIMMERING"
+  if (word.indexOf('-') == -1 && word.indexOf(' ') == -1 && word.length() > 1) {
+    bool all_upper_ascii = true;
+    for (size_t i = 0; i < word.length(); i++) {
+      unsigned char c = (unsigned char)word[i];
+      if (c >= 'a' && c <= 'z') {
+        all_upper_ascii = false;
+        break;
+      }
     }
-    word[0] = toupper(word[0]);  // Convert the first letter to uppercase
+    if (all_upper_ascii) {
+      size_t first_len = ((unsigned char)word[0] >= 0xC0) ? 2 : 1;
+      String head = word.substring(0, first_len);
+      String tail = word.substring(first_len);
+      for (size_t i = 0; i < tail.length(); i++) {
+        unsigned char c = (unsigned char)tail[i];
+        if (c >= 'A' && c <= 'Z') tail[i] = tolower(c);
+      }
+      tail.replace("Ä", "ä");
+      tail.replace("Ö", "ö");
+      tail.replace("Ü", "ü");
+      word = head + tail;
+    }
   }
-#if DEBUG_SERIAL_WIEN_MONITOR
-  Serial.println(word);
-#endif
-  return word;
+  return Screen::FormatViennaText(word);
 }
 
-
-void PrintDegbugMonitors(const std::vector<Monitor>& monitors) {
-  for (const auto& monitor : monitors) {
-    PrintDegbugMonitors(monitor);
+std::vector<String> GetSplittedStrings(String data, char separator) {
+  std::vector<String> result;
+  int start = 0;
+  while (true) {
+    int idx = data.indexOf(separator, start);
+    if (idx == -1) {
+      String chunk = data.substring(start);
+      chunk.trim();
+      if (chunk.length() > 0) result.push_back(chunk);
+      break;
+    }
+    String chunk = data.substring(start, idx);
+    chunk.trim();
+    if (chunk.length() > 0) result.push_back(chunk);
+    start = idx + 1;
   }
+  return result;
 }
 
+String BuildApiUrl(const String& rbl_csv) {
+  std::vector<SelectedEntry> entries = ParseSelectedEntries(rbl_csv);
+  if (entries.empty()) return "";
+  String url = URL_BASE;
+  std::vector<int> seen_rbls;
+  for (const auto& e : entries) {
+    if (std::find(seen_rbls.begin(), seen_rbls.end(), e.rbl) == seen_rbls.end()) {
+      seen_rbls.push_back(e.rbl);
+      url += "&rbl=" + String(e.rbl);
+    }
+  }
+  return url;
+}
 
-std::vector<Monitor> GetMonitorsFromJson(const String& json) {
-  //SmartWatch sm(__FUNCTION__);
-  std::vector<Monitor> monitors_vec;
+std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
+  std::vector<DepartureItem> items;
+  if (json.isEmpty()) return items;
 
-  DynamicJsonDocument root(2048 * 8);
-  DeserializationError error =
-    deserializeJson(root, json, DeserializationOption::NestingLimit(64));
+  // Use an ArduinoJson filter so even 4-6 combined RBL stops parse with minimal RAM
+  StaticJsonDocument<640> filter;
+  filter["data"]["trafficInfos"][0]["description"] = true;
+  filter["data"]["trafficInfos"][0]["relatedLines"] = true;
+  filter["data"]["monitors"][0]["locationStop"]["properties"]["attributes"]["rbl"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["name"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["towards"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["departureTime"]["countdown"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["vehicle"]["name"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["vehicle"]["towards"] = true;
+
+  DynamicJsonDocument root(28672);
+  DeserializationError error = deserializeJson(
+    root, json, DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(64));
 
   if (error) {
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-    Serial.println("Failed to parse JSON response.");
+    Serial.print("JSON parse error: ");
     Serial.println(error.c_str());
-#endif
-    // screenInit();  // draw empty screen
-    delay(global_settings.ms_error_resset_delay);
-
-    return monitors_vec;
+    return items;
   }
 
   const JsonObject data = root["data"];
   const JsonArray traffic_infos = data["trafficInfos"];
-  std::map<String, String> lines_to_description_map;
-  for (const auto& traffic_info : traffic_infos) {
-    if (traffic_info.containsKey("description")) {
-      const String description = Screen::ConvertGermanToLatin(
-        traffic_info["description"].as<String>());
-      const JsonArray related_lines = traffic_info["relatedLines"];
-
-      for (const auto& related_line : related_lines) {
-        String name_transport_with_descr = related_line.as<String>();
-
-        lines_to_description_map[name_transport_with_descr] = description;
-        Serial.print("descr");
-        Serial.print(name_transport_with_descr);
-        Serial.println(description);
+  std::map<String, String> lines_to_description;
+  for (const auto& info : traffic_infos) {
+    if (info.containsKey("description")) {
+      String desc = Screen::FormatViennaText(info["description"].as<String>());
+      const JsonArray related = info["relatedLines"];
+      for (const auto& rel : related) {
+        lines_to_description[rel.as<String>()] = desc;
       }
     }
   }
 
   const JsonArray monitors = data["monitors"];
   for (const auto& monitor : monitors) {
+    int mon_rbl = monitor["locationStop"]["properties"]["attributes"]["rbl"] | 0;
     const JsonArray lines = monitor["lines"];
     for (const auto& line : lines) {
-      const JsonObject departures = line["departures"];
-      Monitor cur_monitor;
+      const JsonVariant departure = line["departures"]["departure"];
+      if (!departure.is<JsonArray>()) continue;
 
-      const JsonVariant departure = departures["departure"];
+      for (const auto& dep : departure.as<JsonArray>()) {
+        if (!dep.containsKey("departureTime")) continue;
 
-      if (departure.is<JsonArray>()) {
-        const JsonArray& departuresArray = departure.as<JsonArray>();
-        // cur_monitor.countdown.reserve(departuresArray.size());
+        DepartureItem item;
+        item.rbl = mon_rbl;
+        if (dep.containsKey("vehicle")) {
+          item.name = dep["vehicle"]["name"].as<String>();
+          item.towards = FixJsonMistake(dep["vehicle"]["towards"].as<String>());
+        } else {
+          item.name = line["name"].as<String>();
+          item.towards = FixJsonMistake(line["towards"].as<String>());
+        }
+        item.name.trim();
+        item.countdown = dep["departureTime"]["countdown"] | -1;
+        if (item.countdown < 0 || item.name.isEmpty()) continue;
 
-        for (const auto& departureItem : departuresArray) {
-          Monitor cur_monitor;
+        auto desc_it = lines_to_description.find(item.name);
+        if (desc_it != lines_to_description.end()) {
+          item.description = desc_it->second;
+        }
 
-          int countdown = -1;
-          if (departureItem.containsKey("vehicle")
-              && departureItem.containsKey("departureTime")) {
-            // Serial.println("_____2");
-
-            const JsonObject vehicle = departureItem["vehicle"];
-            cur_monitor.name = vehicle["name"].as<String>();
-            cur_monitor.towards =
-              FixJsonMistake(vehicle["towards"].as<String>());
-
-            const JsonObject departureTime = departureItem["departureTime"];
-            countdown = departureTime["countdown"].as<int>();
-            countdown = departureTime["countdown"].as<int>();
-            if (countdown != -1) {
-              cur_monitor.countdown.push_back(countdown);
-            }
-            //serializeJsonPretty(departureItem, Serial);
-
-          } else if (departureItem.containsKey("departureTime")) {
-            // Serial.println("_____1");
-            // teake information in upper lavel
-            cur_monitor.name = line["name"].as<String>();
-            cur_monitor.towards = FixJsonMistake(line["towards"].as<String>());
-
-            const JsonObject departureTime = departureItem["departureTime"];
-            countdown = departureTime["countdown"].as<int>();
-            if (countdown != -1) {
-              cur_monitor.countdown.push_back(countdown);
-            }
-
-            // serializeJsonPretty(departureItem, Serial);
+        // Deduplicate identical (rbl, name, towards, countdown)
+        bool exists = false;
+        for (const auto& existing : items) {
+          if (existing.rbl == item.rbl
+              && existing.name == item.name
+              && existing.towards == item.towards
+              && existing.countdown == item.countdown) {
+            exists = true;
+            break;
           }
-          //////////////////////////
-          // description
-          cur_monitor.description = lines_to_description_map[cur_monitor.name];
-          /////////////////////////
-          auto it =
-            std::find_if(monitors_vec.begin(), monitors_vec.end(),
-                         [&cur_monitor](const Monitor& monitor) {
-                           return monitor.name == cur_monitor.name
-                                  && monitor.towards == cur_monitor.towards;
-                         });
-
-          if (it == monitors_vec.end()) {
-            monitors_vec.push_back(
-              cur_monitor);  // If not found, add a new Monitor
-          } else {
-            // If found, update the existing Monitor with the countdown counter
-            if (countdown != -1) {
-              it->countdown.push_back(countdown);
-            }
-          }
+        }
+        if (!exists) {
+          items.push_back(item);
         }
       }
     }
   }
 
-  return monitors_vec;
+  return items;
 }
 
+std::vector<DepartureItem> GetFilteredDepartures(const std::vector<DepartureItem>& data,
+                                                 const String& filter) {
+  if (filter.isEmpty()) return data;
+  std::vector<String> allowed = GetSplittedStrings(filter, ',');
+  if (allowed.empty()) return data;
 
-String GetRandomString(int maxLength) {
-  // Define valid characters
-  String validChars =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  for (auto& a : allowed) a.toUpperCase();
 
-  // Get a random string length from 1 to maxLength
-  int length = random(1, maxLength + 1);
-
-  // Generate a random string
-  String randomString = "";
-  for (int i = 0; i < length; i++) {
-    int randomIndex = random(validChars.length());
-    randomString += validChars[randomIndex];
-  }
-
-  return randomString;
-}
-
-
-/**
- * @brief Splits a string by a specified separator character.
- * @param data The input string to be split.
- * @param separator The character used for splitting.
- * @return A vector of substrings resulting from the split operation.
- */
-std::vector<String> GetSplittedStrings(String data, char separator) {
-  int separatorIndex = 0;
-  std::vector<String> result;
-
-  while (separatorIndex != -1) {
-    separatorIndex = data.indexOf(separator);
-    String chunk = data.substring(0, separatorIndex);
-    result.push_back(chunk);
-    if (separatorIndex != -1) {
-      data = data.substring(separatorIndex + 1);
-    }
-  }
-
-  return result;
-}
-
-
-template<typename T>
-std::vector<T> cyclicSubset(const std::vector<T>& input,
-                            size_t N,
-                            size_t start) {
-  std::vector<T> result;
-  size_t size = input.size();
-
-  // If the input vector is empty or N is 0, return an empty result.
-  if (input.empty() || N == 0) {
-    return result;
-  }
-
-  // Let's start with the start element and add elements to the result.
-  for (size_t i = start; i < start + N; ++i) {
-    result.push_back(input[i % size]);
-  }
-
-  return result;
-}
-
-
-/**
- * @brief Filters a vector of Monitor objects based on a filter string.
- * @param data The input vector of Monitor objects.
- * @param filter The filter string to match against Monitor names.
- * @return A vector containing Monitor objects that match the filter.
- */
-std::vector<Monitor> GetFilteredMonitors(const std::vector<Monitor>& data,
-                                         const String& filter) {
-  if (filter.isEmpty()) {
-    return data;
-  }
-  std::vector<String> custom_names = GetSplittedStrings(filter, ',');
-  std::vector<Monitor> result;
-
-  for (auto& monitor : data) {
-    auto it = std::find(custom_names.begin(), custom_names.end(), monitor.name);
-    if (it != custom_names.end()) {
-      result.push_back(monitor);
-    }
-  }
-
-  return result;
-}
-
-
-void PrintDegbugMonitors(const Monitor& monitor) {
-#if 1
-  Serial.print("Name: ");
-  Serial.print(monitor.name);
-  // Serial.print(" Towards: ");
-  // Serial.print(monitor.towards);
-  Serial.print(" Description: ");
-  Serial.print(monitor.description);
-
-  /*Serial.println("Countdown:");
-    for (int i = 0; i < monitor.countdown.size(); i++) {
-      Serial.print("  ");
-      Serial.print(monitor.countdown[i]);
-    }*/
-  Serial.println();
-#endif
-}
-
-
-/**
- * @brief Updates data for a specific task.
- * @param pvParameters Pointer to task-specific parameters.
- */
-void UpdateDataTask(void* pvParameters) {
-  std::vector<Monitor> allTrafficSetInit;
-  const int& delay_planned_ms = global_settings.ms_task_delay_data_update;
-  int delay_real_ms = 0;
-
-  while (true) {
-    {  //SmartWatch start
-      SmartWatch sm(__FUNCTION__);
-      // Fetch JSON data (may take several seconds)
-      const auto& cfg = global_settings.GetConfig();
-
-      const String& rbl_id = GetJson(cfg.GetLinesRblAsString());
-      allTrafficSetInit = GetMonitorsFromJson(rbl_id);
-      const String& raw_filter = cfg.GetLinesFilterAsString();
-      allTrafficSetInit = GetFilteredMonitors(allTrafficSetInit, raw_filter);
-
-      // Acquire the data mutex
-      if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
-        /* //DEBUG
-            for (auto& c : allTrafficSetInit) {
-              static int k = 0;
-              if (k % 2 == 0) {
-                String random = GetRandomString(25);
-                if (random.length() > 15) {
-                  c.description = random;
-                }
-              }
-              k++;
-            }
-            */
-        if (!allTrafficSetInit.empty()) {
-          pTraficManager->update(allTrafficSetInit);
-#ifdef DEBUG_SERIAL_WIEN_MONITOR
-          Serial.println("Monitor data updated.");
-#endif
-        }
-        // Release the data mutex
-        xSemaphoreGive(dataMutex);
+  std::vector<DepartureItem> result;
+  for (const auto& item : data) {
+    String up = item.name;
+    up.toUpperCase();
+    for (const auto& a : allowed) {
+      if (up == a) {
+        result.push_back(item);
+        break;
       }
-      int execution_ms = static_cast<int>(sm.GetExecution_ms());
-      delay_real_ms = max(0, delay_planned_ms - execution_ms);
-    }  //SmartWatch end
-    vTaskDelay(pdMS_TO_TICKS(delay_real_ms));
-  }
-}
-
-
-/**
- * @brief Updates the screen for a specific task.
- * @param pvParameters Pointer to task-specific parameters.
- */
-void ScreenUpdateTask(void* pvParameters) {
-  const int delay_ms = global_settings.ms_task_delay_screen_update;
-
-  while (true) {
-    // Acquire the data mutex
-    if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
-      pTraficManager->updateScreen();
-      // Serial.println("Screen updated.");
-
-      // Release the data mutex
-      xSemaphoreGive(dataMutex);
     }
-
-    vTaskDelay(pdMS_TO_TICKS(delay_ms));
   }
+  return result;
 }
 
+String GetJson(const String& rbl_csv, int& out_http_code) {
+  out_http_code = 0;
+  if (WiFi.status() != WL_CONNECTED) return "";
 
-/**
- * @brief Retrieves JSON data from a specified URL.
- * @param rbl_id The resource identifier to fetch data from.
- * @return The JSON data as a string or an empty string if unsuccessful.
- */
-String GetJson(const String& rbl_id) {
-  //SmartWatch sm(__FUNCTION__);
-
-  if (WiFi.status() != WL_CONNECTED) {
-    return "";
-  }
+  String url = BuildApiUrl(rbl_csv);
+  if (url.isEmpty()) return "";
 
   HTTPClient http;
-  String url = URL_BASE + rbl_id;
-
-  // Print the URL to the serial port
+  http.setTimeout(10000);
+  http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
   Serial.println(url);
-
-  // Start the HTTP request
   http.begin(url);
-
-  // Get the status code of the response
   int httpCode = http.GET();
-
-  // Print the status code to the serial port
-  Serial.print("HTTP status code: ");
+  out_http_code = httpCode;
+  Serial.print("HTTP status: ");
   Serial.println(httpCode);
 
-  // Check if the request was successful
-  if (httpCode <= 0) {
-    // The request failed
-    Serial.println("Error on HTTP request");
-  } else if (httpCode == HTTP_CODE_OK) {
-    // The request was successful
-    // Get the response payload as a string
+  if (httpCode == HTTP_CODE_OK) {
     String payload = http.getString();
     http.end();
     return payload;
@@ -2078,206 +1539,1971 @@ String GetJson(const String& rbl_id) {
 }
 
 
-/**
- * @brief Manages Wi-Fi configuration using WiFiManager.
- */
-void WiFiManagerTask() {
-  //SmartWatch sm(__FUNCTION__);
-  WiFiManager wifiManager;
-  wifiManager.setDebugOutput(true);
-  //const char* custom_html = "<style>button{background-color:red;}</style>";
-  //wifiManager.setCustomHeadElement(custom_html);
+//////////////////////////// Backlight, Solar Math & Night Mode ////////////////////////////
 
-  // Load saved configuration
-  const Config& old_config = global_settings.GetConfig();
-  Serial.println("getter");
-  Config new_config;
-  // Convert configuration values to strings
-  const String& rblValue = old_config.GetLinesRblAsString();
-  const String& countValue = old_config.GetLinesCountAsString();
-  const String& filterValue = old_config.GetLinesFilterAsString();
+static bool GetViennaTime(struct tm& tm_out) {
+  time_t now = time(nullptr);
+  if (now < 1600000000L) return false;  // NTP not synced yet
+  localtime_r(&now, &tm_out);
+  return true;
+}
 
-  // Create Wi-FiManager parameters
-  WiFiManagerParameter custom_html_elem_hr("<hr>");
-  String cpp_lines_rbl_promt = StringDatabase::GetRBLPrompt();
+static bool GetUtcTime(struct tm& tm_out) {
+  time_t now = time(nullptr);
+  if (now < 1600000000L) return false;
+  gmtime_r(&now, &tm_out);
+  return true;
+}
 
-  String cpp_line_count_promt = StringDatabase::GetLineCountPrompt(
-    Config::cnt_min_lines, Config::cnt_max_lines, Config::cnt_default_lines);
+// NOAA solar elevation formula at Vienna (48.2082 N, 16.3738 E), accurate to ~1-2 min
+static double CalcViennaSolarElevationDeg(int doy_1based, double utc_hours) {
+  const double deg2rad = M_PI / 180.0;
+  double gamma = (2.0 * M_PI / 365.0) * (doy_1based - 1.0 + (utc_hours - 12.0) / 24.0);
+  double eqtime = 229.18 * (0.000075
+                            + 0.001868 * cos(gamma) - 0.032077 * sin(gamma)
+                            - 0.014615 * cos(2.0 * gamma) - 0.040849 * sin(2.0 * gamma));
+  double decl = 0.006918
+                - 0.399912 * cos(gamma) + 0.070257 * sin(gamma)
+                - 0.006758 * cos(2.0 * gamma) + 0.000907 * sin(2.0 * gamma)
+                - 0.002697 * cos(3.0 * gamma) + 0.001480 * sin(3.0 * gamma);
+  double tst = utc_hours * 60.0 + eqtime + 4.0 * VIENNA_LON;
+  double ha = (tst / 4.0 - 180.0) * deg2rad;
+  double lat_r = VIENNA_LAT * deg2rad;
+  double sin_alt = sin(lat_r) * sin(decl) + cos(lat_r) * cos(decl) * cos(ha);
+  sin_alt = max(-1.0, min(1.0, sin_alt));
+  return asin(sin_alt) / deg2rad;
+}
 
-  String cpp_line_filter_promt = StringDatabase::GetLineFilterPrompt();
-  String cpp_ssid = StringDatabase::GetWiFissid();
-  String cpp_instruction = StringDatabase::GetInstructionsText();
-  WiFiManagerParameter rblParam("lines_rbl", cpp_lines_rbl_promt.c_str(),
-                                rblValue.c_str(), 64);
+static bool GetCurrentViennaSolarElevation(double& out_deg) {
+  struct tm utc_tm;
+  if (!GetUtcTime(utc_tm)) return false;
+  double utc_h = utc_tm.tm_hour + utc_tm.tm_min / 60.0 + utc_tm.tm_sec / 3600.0;
+  out_deg = CalcViennaSolarElevationDeg(utc_tm.tm_yday + 1, utc_h);
+  return true;
+}
 
-  WiFiManagerParameter countParam("lines_count", cpp_line_count_promt.c_str(),
-                                  countValue.c_str(), 64);
-  WiFiManagerParameter filterParam(
-    "lines_filter", cpp_line_filter_promt.c_str(), filterValue.c_str(), 64);
+static String GetViennaSunTimesText() {
+  struct tm loc_tm, utc_tm;
+  if (!GetViennaTime(loc_tm) || !GetUtcTime(utc_tm)) return "";
+  int doy = utc_tm.tm_yday + 1;
+  // Determine current local UTC offset in minutes (handles CET +60 / CEST +120 automatically)
+  int tz_min = (loc_tm.tm_hour - utc_tm.tm_hour) * 60 + (loc_tm.tm_min - utc_tm.tm_min);
+  if (tz_min < -720) tz_min += 1440;
+  if (tz_min > 720) tz_min -= 1440;
 
-  // Add parameters to Wi-FiManager
-  wifiManager.addParameter(&rblParam);
-  wifiManager.addParameter(&custom_html_elem_hr);
-  wifiManager.addParameter(&countParam);
-  wifiManager.addParameter(&custom_html_elem_hr);
-  wifiManager.addParameter(&filterParam);
-
-  if (WiFi.psk().length() == 0) {
-    // show screen wifi hint
-    const int FONT_SIZE = global_settings.size_start_instruction_font;
-    tft.setTextSize(0);
-    tft.setTextColor(TFT_TEXT, TFT_BG);
-    tft.setCursor(0, 0, FONT_SIZE);
-    tft.print(cpp_instruction);
+  int sr = -1, ss = -1;
+  double prev_e = CalcViennaSolarElevationDeg(doy, 0.0);
+  for (int m = 2; m < 1440; m += 2) {
+    double e = CalcViennaSolarElevationDeg(doy, m / 60.0);
+    if (prev_e < -0.833 && e >= -0.833) sr = (m + tz_min + 1440) % 1440;
+    if (prev_e >= -0.833 && e < -0.833) ss = (m + tz_min + 1440) % 1440;
+    prev_e = e;
   }
+  if (sr < 0 || ss < 0) return "";
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%02d:%02d - %02d:%02d", sr / 60, sr % 60, ss / 60, ss % 60);
+  return String(buf);
+}
 
+void SetBacklightFloat(float pct) {
+  if (pct <= 0.05f) {
+    ledcWrite(BL_LEDC_CHANNEL, 0);
+    return;
+  }
+  float f = constrain(pct, 0.5f, 100.0f) / 100.0f;
+  // Perceptual curve on 10-bit PWM (0..1023) for completely smooth low-end dimming
+  int duty = static_cast<int>(BL_LEDC_MAX * (0.72f * f * f + 0.28f * f) + 0.5f);
+  duty = constrain(duty, 6, BL_LEDC_MAX);
+  ledcWrite(BL_LEDC_CHANNEL, duty);
+}
 
-  // Attempt to connect to Wi-Fi
-  bool isConnected = wifiManager.autoConnect(cpp_ssid.c_str());
+void SetBacklightPercent(uint8_t pct) {
+  SetBacklightFloat(static_cast<float>(pct));
+}
 
-  new_config.SetLinesFilter(filterParam.getValue());
-  new_config.SetLinesRBL(rblParam.getValue());
-  new_config.SetLinesCount(countParam.getValue());
+String GetFormattedTime() {
+  struct tm tm_now;
+  if (!GetViennaTime(tm_now)) return "";
+  char buf[10];
+  snprintf(buf, sizeof(buf), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+  return String(buf);
+}
 
-  Serial.println(new_config.GetLinesFilterAsString());
-  Serial.println(new_config.GetLinesRblAsString());
-  Serial.println(new_config.GetLinesCountAsString());
+bool IsInNightWindow() {
+  const Config& cfg = global_settings.GetConfig();
+  if (!cfg.GetNightEnabled()) return false;
 
-  if (!isConnected) {
-    Serial.println("Failed to connect");
-    ESP.restart();
-  } else {
-    // Save the configuration to EEPROM
-    tft.fillScreen(TFT_BG);
-    if (old_config != new_config) {
-      global_settings.SetConfig(new_config);
+  struct tm tm_now;
+  if (!GetViennaTime(tm_now)) return false;
+
+  int now_min = tm_now.tm_hour * 60 + tm_now.tm_min;
+  int start_min = ParseHHMMToMinutes(cfg.GetNightStart(), 23 * 60);
+  int end_min = ParseHHMMToMinutes(cfg.GetNightEnd(), 6 * 60 + 30);
+
+  if (start_min == end_min) return false;
+  if (start_min < end_min) {
+    return now_min >= start_min && now_min < end_min;
+  }
+  return (now_min >= start_min) || (now_min < end_min);
+}
+
+float ComputeTargetBrightnessFloat() {
+  if (g_ota_in_progress) return max(40.0f, (float)g_live_brightness);
+  if (g_manual_off) return 0.0f;
+
+  const Config& cfg = global_settings.GetConfig();
+
+  // Compute day/sunset smooth target
+  float active_bright = (float)g_live_brightness;
+  if (!g_manual_bright_override && cfg.GetSunsetDimEnabled()) {
+    double elev = 0.0;
+    if (GetCurrentViennaSolarElevation(elev)) {
+      float day_b = (float)cfg.GetBrightness();
+      float eve_b = (float)cfg.GetSunsetBrightness();
+      if (elev >= 6.0) {
+        active_bright = day_b;
+      } else if (elev <= -6.0) {
+        active_bright = eve_b;
+      } else {
+        // Smoothstep blend across golden hour / civil twilight (+6 deg -> -6 deg)
+        float t = (float)((elev + 6.0) / 12.0);
+        float s = t * t * (3.0f - 2.0f * t);
+        active_bright = eve_b + (day_b - eve_b) * s;
+      }
     }
-    Serial.println("Saved!");
+  }
+
+  if (IsInNightWindow()) {
+    unsigned long wake_until = g_night_wake_until_ms;
+    if (wake_until != 0 && (long)(wake_until - millis()) > 0) {
+      return active_bright;
+    }
+    return (float)cfg.GetNightBrightness();
+  }
+  return active_bright;
+}
+
+uint8_t ComputeTargetBrightness() {
+  return static_cast<uint8_t>(ComputeTargetBrightnessFloat() + 0.5f);
+}
+
+void ToggleDisplayFromInput() {
+  const Config& cfg = global_settings.GetConfig();
+  bool currently_off = (ComputeTargetBrightness() == 0);
+  if (currently_off) {
+    g_manual_off = false;
+    if (IsInNightWindow()) {
+      g_night_wake_until_ms = millis() + (unsigned long)cfg.GetNightWakeMin() * 60000UL;
+    }
+    g_force_immediate_fetch = true;
+    Serial.println("Display -> ON");
+  } else {
+    if (IsInNightWindow() && g_night_wake_until_ms != 0 && cfg.GetNightBrightness() == 0) {
+      g_night_wake_until_ms = 0;
+    } else {
+      g_manual_off = true;
+    }
+    Serial.println("Display -> OFF");
   }
 }
 
-
-/**
- * @brief Prints system information including free heap memory.
- */
-void PrintSystemInfo() {
-  // Get the free heap memory
-  uint32_t freeHeap = ESP.getFreeHeap();
-  Serial.print("FreeHeap:");
-  Serial.print(freeHeap);
-  Serial.print(", ");
-  Serial.println();
+void WakeDisplayIfNight() {
+  g_manual_off = false;
+  if (IsInNightWindow()) {
+    g_night_wake_until_ms = millis() + (unsigned long)global_settings.GetConfig().GetNightWakeMin() * 60000UL;
+  }
+  g_force_immediate_fetch = true;
 }
 
 
+//////////////////////////// Color, Hostname & HTML Helpers ////////////////////////////
+
 /**
- * @brief Task to monitor and handle reset button presses.
- * @param pvParameters Pointer to task-specific parameters.
+ * @brief Converts "#RRGGBB" to TFT_eSPI 565 color.
+ *        R and B are swapped because Setup206 (TFT_BGR) renders sprite text
+ *        with reversed red/blue channels on standard T-Display-S3 panels.
  */
-void ResetActionsTask(void* pvParameters) {
-  // Define the button pin
-  const int buttonPin = global_settings.pin_reset_button;
+uint16_t HexToColor565(const String& hex) {
+  String h = hex;
+  if (h.startsWith("#")) h.remove(0, 1);
+  if (h.length() != 6) h = "FFB414";
+  long value = strtol(h.c_str(), nullptr, 16);
+  uint8_t r = (value >> 16) & 0xFF;
+  uint8_t g = (value >> 8) & 0xFF;
+  uint8_t b = value & 0xFF;
+  return tft.color565(b, g, r);
+}
 
-  // Set the button pin as an input
-  pinMode(buttonPin, INPUT);
-  // Initialize button state to HIGH (assuming active LOW button)
-  int buttonState = HIGH;
-  // Counter for consecutive LOW readings
-  int consecutiveLowReads = 0;
-  const int& hard_threshold = global_settings.sec_press_hard_resset_button;
-  const int& soft_threshold = global_settings.sec_press_soft_resset_button;
+String GetHostname() {
+  const String& h = global_settings.GetConfig().GetHostnameRaw();
+  if (h.length() > 0) return h;
+  return "wienerlinien";
+}
 
-  while (1) {
-    // Read the state of the button
-    buttonState = digitalRead(buttonPin);
+String HtmlEscape(const String& in) {
+  String out;
+  out.reserve(in.length() + 16);
+  for (size_t i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '&') out += "&amp;";
+    else if (c == '<') out += "&lt;";
+    else if (c == '>') out += "&gt;";
+    else if (c == '\'') out += "&#39;";
+    else if (c == '"') out += "&quot;";
+    else out += c;
+  }
+  return out;
+}
 
-    // Check if the button is pressed (LOW)
-    if (buttonState == LOW) {
-      consecutiveLowReads++;
+
+//////////////////////////// Web UI Pages & Endpoints ////////////////////////////
+
+static const char* kCommonCss =
+  "<style>"
+  ":root{--bg:#f6f6f4;--surface:#fff;--line:#e6e6e3;--ink:#18181b;--muted:#71717a;--red:#c8102e;--soft:#f1f1ef;}"
+  "*{box-sizing:border-box;}"
+  "body{font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',system-ui,sans-serif;"
+  "background:var(--bg);color:var(--ink);max-width:460px;margin:0 auto;padding:24px 16px 48px;line-height:1.45;-webkit-font-smoothing:antialiased;}"
+  "header{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;}"
+  "h1{font-size:1.15rem;font-weight:600;letter-spacing:-.01em;margin:0;}"
+  ".sub{font-size:.8rem;color:var(--muted);margin-top:2px;}"
+  ".sec{background:var(--surface);border:1px solid var(--line);border-radius:10px;margin-bottom:12px;overflow:hidden;}"
+  ".pad{padding:14px 16px;}"
+  ".sec-h{font-size:.75rem;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 10px;}"
+  ".row{display:flex;gap:10px;align-items:center;}.row>*{flex:1;}"
+  ".split{display:flex;align-items:center;justify-content:space-between;gap:12px;}"
+  "label{display:block;font-size:.82rem;color:var(--muted);margin:10px 0 4px;}"
+  "label:first-child{margin-top:0;}"
+  "input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);font-size:.92rem;font-family:inherit;}"
+  "input:focus,select:focus{outline:none;border-color:#a1a1aa;}"
+  "input[type=color]{height:38px;padding:3px;cursor:pointer;}"
+  "input[type=range]{padding:0;border:none;accent-color:var(--ink);cursor:pointer;}"
+  "button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;font-family:inherit;font-size:.9rem;font-weight:500;"
+  "padding:10px 14px;border-radius:8px;border:1px solid transparent;cursor:pointer;text-decoration:none;width:100%;}"
+  ".btn-pri{background:var(--ink);color:#fff;}.btn-pri:hover{background:#27272a;}"
+  ".btn-sec{background:var(--soft);color:var(--ink);border-color:var(--line);}.btn-sec:hover{background:#e9e9e6;}"
+  ".btn-ghost{background:transparent;color:var(--muted);border-color:var(--line);font-size:.84rem;padding:8px 12px;}"
+  ".btn-danger{background:transparent;color:var(--red);border-color:#f3d2d7;}.btn-danger:hover{background:#fdf2f4;}"
+  ".sw{position:relative;display:inline-block;width:44px;height:26px;flex:none;cursor:pointer;}"
+  ".sw input{opacity:0;width:0;height:0;}"
+  ".sw span{position:absolute;inset:0;background:#d4d4d8;border-radius:99px;transition:.18s;}"
+  ".sw span:before{content:'';position:absolute;height:20px;width:20px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.18s;box-shadow:0 1px 2px rgba(0,0,0,.18);}"
+  ".sw input:checked+span{background:var(--ink);}.sw input:checked+span:before{transform:translateX(18px);}"
+  ".stop-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);}"
+  ".stop-item:last-child{border-bottom:none;padding-bottom:0;}"
+  ".stop-name{font-size:.92rem;font-weight:500;}"
+  ".stop-meta{font-size:.8rem;color:var(--muted);margin-top:2px;display:flex;flex-wrap:wrap;align-items:center;gap:6px;}"
+  ".badge{display:inline-block;font-size:.72rem;font-weight:600;padding:1px 6px;border-radius:4px;background:var(--red);color:#fff;}"
+  ".pw-wrap{position:relative;display:flex;align-items:center;}"
+  ".pw-wrap input{padding-right:42px;}"
+  ".pw-eye{position:absolute;right:4px;width:34px;height:32px;padding:0;border:none;background:transparent;color:var(--muted);border-radius:6px;display:inline-flex;align-items:center;justify-content:center;}"
+  ".pw-eye:hover{color:var(--ink);background:var(--soft);}"
+  ".rm{background:none;border:none;color:var(--muted);font-size:1rem;width:26px;height:26px;padding:0;border-radius:6px;flex:none;}"
+  ".rm:hover{background:var(--soft);color:var(--ink);}"
+  ".stop-acts{display:flex;align-items:center;gap:2px;flex:none;}"
+  ".stop-num{font-size:.75rem;color:var(--muted);width:16px;text-align:center;flex:none;font-variant-numeric:tabular-nums;}"
+  ".min-pill{display:inline-flex;align-items:center;gap:3px;font-size:.75rem;color:var(--muted);margin-left:auto;padding-left:6px;}"
+  ".min-pill input{width:38px;padding:2px 4px;font-size:.78rem;text-align:center;border-radius:5px;border:1px solid var(--line);background:var(--soft);color:var(--ink);}"
+  ".min-pill input:focus{background:var(--surface);}"
+  ".seg{display:inline-flex;background:var(--soft);border:1px solid var(--line);border-radius:7px;padding:2px;gap:2px;}"
+  ".seg button{width:28px;height:24px;padding:0;font-size:.8rem;font-weight:500;border-radius:5px;border:none;background:transparent;color:var(--muted);}"
+  ".seg button.on{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08);}"
+  ".res-box{margin-top:6px;border:1px solid var(--line);border-radius:8px;max-height:240px;overflow-y:auto;background:var(--surface);display:none;}"
+  ".res-item{padding:9px 11px;border-bottom:1px solid var(--line);cursor:pointer;}"
+  ".res-item:last-child{border-bottom:none;}.res-item:hover{background:var(--soft);}"
+  "details.sec summary{list-style:none;padding:13px 16px;font-size:.92rem;font-weight:500;cursor:pointer;display:flex;align-items:center;justify-content:space-between;user-select:none;}"
+  "details.sec summary::-webkit-details-marker{display:none;}"
+  "details.sec summary:after{content:'+';color:var(--muted);font-size:1.1rem;font-weight:400;}"
+  "details.sec[open] summary:after{content:'\\2212';}"
+  "details.sec[open] summary{border-bottom:1px solid var(--line);}"
+  ".net-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;margin-top:6px;border:1px solid var(--line);border-radius:7px;cursor:pointer;font-size:.88rem;}"
+  ".net-item:hover{background:var(--soft);}"
+  ".links{display:flex;gap:8px;margin-top:10px;}"
+  ".bar-bg{height:6px;background:var(--soft);border-radius:3px;overflow:hidden;margin-top:5px;}"
+  ".bar-fg{height:100%;background:var(--ink);transition:width .12s;}"
+  ".muted{font-size:.8rem;color:var(--muted);}"
+  "a.back{font-size:.85rem;color:var(--muted);text-decoration:none;}a.back:hover{color:var(--ink);}"
+  "</style>";
+
+String BuildSettingsPage() {
+  const Config& cfg = global_settings.GetConfig();
+  bool disp_on = (ComputeTargetBrightness() > 0);
+  String time_str = GetFormattedTime();
+
+  String h;
+  h.reserve(8500);
+  h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+       "<title>Wiener Linien</title>";
+  h += kCommonCss;
+  h += "</head><body>";
+
+  // Clean header with inline display toggle
+  h += "<header><div>"
+       "<h1>Wiener Linien</h1>"
+       "<div class='sub'><span id='st-host'>" + HtmlEscape(GetHostname()) + ".local</span>"
+       "<span id='st-time'>" + (time_str.length() ? (" &middot; " + time_str) : "") + "</span>"
+       "<span id='st-mode'></span></div>"
+       "</div>"
+       "<label class='sw' title='Display ein/aus'>"
+       "<input type='checkbox' id='sw-disp'" + String(disp_on ? " checked" : "") + " onchange='toggleDisp(this.checked)'>"
+       "<span></span></label></header>";
+
+  // Slim live brightness bar
+  h += "<div class='sec pad'>"
+       "<div class='split' style='margin-bottom:6px;'>"
+       "<span style='font-size:.86rem;font-weight:500;'>Helligkeit</span>"
+       "<span class='muted' id='br-val'>" + String(g_live_brightness) + "%</span></div>"
+       "<input type='range' min='5' max='100' value='" + String(g_live_brightness)
+       + "' oninput='setBright(this.value)'>"
+       "</div>";
+
+  h += "<form method='POST' action='/save' id='cfg-form'>";
+
+  // Stops section (auto-sized 1-4 rows based on chosen lines, capped at 4)
+  h += "<div class='sec pad'>"
+       "<div class='split' style='margin-bottom:10px;'>"
+       "<div class='sec-h' style='margin:0;'>Haltestellen &amp; Linien</div>"
+       "<span class='muted' id='row-cnt'>0 / 4</span></div>"
+       "<input type='hidden' name='count' value='4'>"
+       "<div id='selected-stops' style='margin-bottom:10px;'></div>"
+       "<input type='search' id='stop-q' placeholder='Haltestelle, Linie oder Richtung suchen...' autocomplete='off'>"
+       "<div id='stop-res' class='res-box'></div>"
+       "<input type='hidden' name='rbl' id='rbl-hidden' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
+       "</div>";
+
+  // Sunset dimming & Night mode section
+  String sun_times = GetViennaSunTimesText();
+  h += "<div class='sec pad'>"
+       "<div class='split'>"
+       "<div><div style='font-size:.92rem;font-weight:500;'>Sonnenuntergang dimmen</div>"
+       "<div class='muted'>Wien" + (sun_times.length() ? (" &middot; heute " + sun_times) : "") + "</div></div>"
+       "<label class='sw'>"
+       "<input type='checkbox' name='sunset_dim_enabled' id='sw-sun' value='1'"
+       + String(cfg.GetSunsetDimEnabled() ? " checked" : "") + " onchange='toggleSunUI()'>"
+       "<span></span></label></div>"
+       "<div id='sun-fields' style='margin-top:10px;" + String(cfg.GetSunsetDimEnabled() ? "" : "display:none;") + "'>"
+       "<label>Abend-Helligkeit (%)</label>"
+       "<input type='number' name='sunset_brightness' min='5' max='100' value='" + String(cfg.GetSunsetBrightness()) + "'>"
+       "</div>"
+       "<div style='border-top:1px solid var(--line);margin:14px 0 12px;'></div>"
+       "<div class='split'>"
+       "<div><div style='font-size:.92rem;font-weight:500;'>Nachtmodus</div>"
+       "<div class='muted'>Display nachts automatisch ausschalten</div></div>"
+       "<label class='sw'>"
+       "<input type='checkbox' name='night_enabled' id='sw-night' value='1'"
+       + String(cfg.GetNightEnabled() ? " checked" : "") + " onchange='toggleNightUI()'>"
+       "<span></span></label></div>"
+       "<div id='night-fields' style='margin-top:12px;" + String(cfg.GetNightEnabled() ? "" : "display:none;") + "'>"
+       "<div class='row'><div>"
+       "<label>Aus ab</label>"
+       "<input type='time' name='night_start' value='" + cfg.GetNightStart() + "'>"
+       "</div><div>"
+       "<label>An ab</label>"
+       "<input type='time' name='night_end' value='" + cfg.GetNightEnd() + "'>"
+       "</div></div></div></div>";
+
+  // Collapsible: Anzeige
+  h += "<details class='sec'><summary>Anzeige</summary><div class='pad'>"
+       "<div class='row'><div>"
+       "<label>Schriftart</label><select name='font_style'>"
+       "<option value='led'" + String(!cfg.UseSmoothFont() ? " selected" : "") + ">LED-Pixel</option>"
+       "<option value='smooth'" + String(cfg.UseSmoothFont() ? " selected" : "") + ">Glatt</option>"
+       "</select></div><div>"
+       "<label>Drehung</label><select name='rotation'>"
+       "<option value='1'" + String(cfg.GetRotation() == 1 ? " selected" : "") + ">0&deg;</option>"
+       "<option value='3'" + String(cfg.GetRotation() == 3 ? " selected" : "") + ">180&deg;</option>"
+       "</select></div></div>"
+       "<label>Textfarbe</label>"
+       "<div style='display:flex;gap:6px;align-items:center;'>"
+       "<input type='color' name='text_color' id='col-in' value='" + cfg.GetTextColorAsString() + "' style='flex:1;'>"
+       "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FFB414'\">Bernstein</button>"
+       "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FF9500'\">Warm</button>"
+       "</div>"
+       "<div class='row'><div>"
+       "<label>Standard-Helligkeit (%)</label>"
+       "<input type='number' name='brightness' id='br-def' min='5' max='100' value='" + String(cfg.GetBrightness()) + "'>"
+       "</div><div>"
+       "<label>Nacht-Helligkeit (0 = aus)</label>"
+       "<input type='number' name='night_brightness' min='0' max='50' value='" + String(cfg.GetNightBrightness()) + "'>"
+       "</div></div>"
+       "<label>Aufwecken im Nachtmodus (Min.)</label>"
+       "<input type='number' name='night_wake_min' min='1' max='60' value='" + String(cfg.GetNightWakeMin()) + "'>"
+       "<label>RBL:Linie[:Min] direkt bearbeiten (optional)</label>"
+       "<input id='rbl-manual' placeholder='z.B. 2043:71, 2619:18, 4901:U3:5' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
+       "<input type='hidden' name='filter' value=''>"
+       "</div></details>";
+
+  // Collapsible: WLAN
+  h += "<details class='sec'><summary>WLAN</summary><div class='pad'>"
+       "<div class='muted' style='margin-bottom:8px;'>Verbunden mit <b>" + HtmlEscape(WiFi.SSID())
+       + "</b> (" + String(WiFi.RSSI()) + " dBm &middot; " + WiFi.localIP().toString() + ") &middot; nur 2,4 GHz</div>"
+       "<button type='button' class='btn-sec' id='btn-scan' onclick='scanWifi()'>Netzwerke suchen</button>"
+       "<div id='net-list'></div>"
+       "<label>WLAN-Name (SSID)</label>"
+       "<input id='ssid' name='ssid' value='" + HtmlEscape(WiFi.SSID()) + "'>"
+       "<label>Passwort (leer = unver&auml;ndert)</label>"
+       "<div class='pw-wrap'><input id='pass' type='password' name='pass' autocomplete='new-password'>"
+       "<button type='button' class='pw-eye' onclick='togglePw(this)' aria-label='Passwort anzeigen' title='Passwort anzeigen'></button></div>"
+       "</div></details>";
+
+  // Collapsible: Erweitert
+  h += "<details class='sec'><summary>Erweitert</summary><div class='pad'>"
+       "<label>Ger&auml;tename (.local)</label>"
+       "<input name='hostname' value='" + HtmlEscape(GetHostname()) + "'>"
+       "<div class='row'><div>"
+       "<label>Kapazitiver Touch</label><select name='touch_mode'>"
+       "<option value='off'" + String(cfg.GetTouchMode() == "off" ? " selected" : "") + ">Aus</option>"
+       "<option value='combined'" + String(cfg.GetTouchMode() == "combined" ? " selected" : "") + ">Alle 7 Rand-Pins</option>";
+  for (int i = 0; i < kTouchPinCount; ++i) {
+    String ps = String(kTouchPins[i]);
+    h += "<option value='" + ps + "'" + String(cfg.GetTouchMode() == ps ? " selected" : "") + ">GPIO " + ps + "</option>";
+  }
+  h += "</select></div><div>"
+       "<label>Touch-Schwelle</label>"
+       "<input type='number' name='touch_threshold' min='100' max='50000' value='" + String(cfg.GetTouchThreshold()) + "'>"
+       "</div></div>"
+       "<input type='hidden' name='touch_cycles' value='" + String(cfg.GetTouchCycles()) + "'>"
+       "<div class='links'>"
+       "<a class='btn btn-ghost' href='/touch'>Touch Lab</a>"
+       "<a class='btn btn-ghost' href='/update'>Firmware Update</a>"
+       "</div>"
+       "<div style='margin-top:12px;padding-top:12px;border-top:1px solid var(--line);'>"
+       "<button type='button' class='btn-danger' onclick='resetWifi()'>WLAN zur&uuml;cksetzen</button>"
+       "<div class='muted' style='margin-top:6px;'>Tipp: 5x kurz aus- und einstecken (je ~2s) startet ebenfalls den WLAN-Setup-Modus.</div>"
+       "</div></div></details>";
+
+  h += "<button type='submit' class='btn-pri' id='btn-save' style='margin-top:6px;'>Speichern</button>"
+       "<div class='muted' id='save-msg' style='text-align:center;margin-top:8px;min-height:1.2em;'></div>"
+       "</form>";
+
+  h += "<form method='POST' action='/wifi_reset' id='wifi-reset-form' style='display:none;'></form>";
+
+  // Clean JS: station search, selected chips, instant display/brightness, Wi-Fi scan
+  h += "<script>"
+       "let stopsDb=null,stopsMap=new Map(),selectedRbls=[],brTimer=null;"
+       "const EYE_SHOW='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';"
+       "const EYE_HIDE='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94\"/><path d=\"M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.49\"/><line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';"
+       "document.querySelectorAll('.pw-eye').forEach(b=>b.innerHTML=EYE_SHOW);"
+       "function togglePw(btn){const inp=btn.previousElementSibling;const show=inp.type==='password';inp.type=show?'text':'password';btn.innerHTML=show?EYE_HIDE:EYE_SHOW;}"
+       "function makeBadge(l){"
+       " const b=document.createElement('span');b.className='badge';b.textContent=l;"
+       " const u=l.trim().toUpperCase();"
+       " const m={U1:'#e3000f',U2:'#a862a4',U3:'#ef7c00',U4:'#00963f',U5:'#008f95',U6:'#9d6830',LB:'#005ca9',WLB:'#005ca9'};"
+       " if(m[u]){b.style.background=m[u];}"
+       " else if(/^N\\d/.test(u)){b.style.background='#0f265c';b.style.color='#ffd43b';}"
+       " else if(/[AB]R?$/.test(u)){b.style.background='#1b5e9e';}"
+       " else{b.style.background='#c8102e';}"
+       " return b;"
+       "}"
+       "function norm(s){return(s||'').toLowerCase().replace(/\\u00e4/g,'a').replace(/\\u00f6/g,'o').replace(/\\u00fc/g,'u').replace(/\\u00df/g,'ss');}"
+       "function parseRbls(str){return(str||'').split(/[,;]+/).map(s=>s.trim()).filter(Boolean).slice(0,4);}"
+       "function syncRblInputs(){"
+       " const v=selectedRbls.join(', ');"
+       " document.getElementById('rbl-hidden').value=v;"
+       " document.getElementById('rbl-manual').value=v;"
+       "}"
+       "function splitTok(tok){const p=(tok||'').split(':');return{rbl:(p[0]||'').trim(),line:(p[1]||'').trim(),min:Math.max(0,Math.min(60,parseInt(p[2]||'0',10)||0))};}"
+       "function fmtTok(o){return o.min>0?(o.rbl+':'+o.line+':'+o.min):(o.line?(o.rbl+':'+o.line):o.rbl);}"
+       "function renderSelected(){"
+       " const box=document.getElementById('selected-stops');"
+       " const cnt=document.getElementById('row-cnt');if(cnt)cnt.textContent=selectedRbls.length+' / 4';"
+       " const sq=document.getElementById('stop-q');"
+       " if(sq){const full=selectedRbls.length>=4;sq.disabled=full;sq.placeholder=full?'Maximal 4 Linien gew\\u00e4hlt':'Haltestelle, Linie oder Richtung suchen...';if(full){sq.value='';document.getElementById('stop-res').style.display='none';}}"
+       " if(!selectedRbls.length){box.innerHTML='<div class=\"muted\">Noch keine Linie gew\\u00e4hlt.</div>';return;}"
+       " box.innerHTML='';"
+       " selectedRbls.forEach((tok,idx)=>{"
+       "  const p=splitTok(tok);"
+       "  const rec=stopsMap.get(p.rbl+':'+p.line)||stopsMap.get(p.rbl);"
+       "  const row=document.createElement('div');row.className='stop-item';"
+       "  const left=document.createElement('div');left.style.display='flex';left.style.alignItems='center';left.style.gap='10px';left.style.minWidth='0';left.style.flex='1';"
+       "  const num=document.createElement('span');num.className='stop-num';num.textContent=String(idx+1);"
+       "  left.appendChild(num);"
+       "  const info=document.createElement('div');info.style.minWidth='0';info.style.flex='1';"
+       "  if(rec){"
+       "   const top=document.createElement('div');top.className='stop-meta';top.style.marginTop='0';"
+       "   top.appendChild(makeBadge(rec[2]));"
+       "   const nm=document.createElement('span');nm.className='stop-name';nm.style.color='var(--ink)';nm.textContent=rec[1];top.appendChild(nm);"
+       "   info.appendChild(top);"
+       "   const sub=document.createElement('div');sub.className='stop-meta';"
+       "   if(rec[3]){const dir=document.createElement('span');dir.textContent='\\u2192 '+rec[3];sub.appendChild(dir);}"
+       "   const mp=document.createElement('span');mp.className='min-pill';mp.title='Abfahrten unter X Min. ausblenden';"
+       "   mp.appendChild(document.createTextNode('ab'));"
+       "   const mi=document.createElement('input');mi.type='number';mi.min='0';mi.max='60';mi.placeholder='0';mi.value=p.min>0?String(p.min):'';"
+       "   mi.onchange=mi.oninput=()=>{const v=Math.max(0,Math.min(60,parseInt(mi.value||'0',10)||0));selectedRbls[idx]=fmtTok({rbl:p.rbl,line:p.line,min:v});syncRblInputs();};"
+       "   mp.appendChild(mi);mp.appendChild(document.createTextNode('min'));"
+       "   sub.appendChild(mp);info.appendChild(sub);"
+       "  }else{"
+       "   const nm=document.createElement('div');nm.className='stop-name';nm.textContent=tok;"
+       "   info.appendChild(nm);"
+       "  }"
+       "  left.appendChild(info);"
+       "  const acts=document.createElement('div');acts.className='stop-acts';"
+       "  if(selectedRbls.length>1){"
+       "   const up=document.createElement('button');up.type='button';up.className='rm';up.innerHTML='&uarr;';up.disabled=(idx===0);"
+       "   up.onclick=()=>{const t=selectedRbls[idx-1];selectedRbls[idx-1]=selectedRbls[idx];selectedRbls[idx]=t;syncRblInputs();renderSelected();};"
+       "   const dn=document.createElement('button');dn.type='button';dn.className='rm';dn.innerHTML='&darr;';dn.disabled=(idx===selectedRbls.length-1);"
+       "   dn.onclick=()=>{const t=selectedRbls[idx+1];selectedRbls[idx+1]=selectedRbls[idx];selectedRbls[idx]=t;syncRblInputs();renderSelected();};"
+       "   acts.appendChild(up);acts.appendChild(dn);"
+       "  }"
+       "  const rm=document.createElement('button');rm.type='button';rm.className='rm';rm.innerHTML='&times;';rm.title='Entfernen';"
+       "  rm.onclick=()=>{selectedRbls.splice(idx,1);syncRblInputs();renderSelected();};"
+       "  acts.appendChild(rm);"
+       "  row.appendChild(left);row.appendChild(acts);box.appendChild(row);"
+       " });"
+       "}"
+       "async function loadStops(){"
+       " selectedRbls=parseRbls(document.getElementById('rbl-hidden').value);"
+       " renderSelected();"
+       " try{"
+       "  const r=await fetch('/api/stops.json?v=2');stopsDb=await r.json();"
+       "  stopsDb.forEach(rec=>{"
+       "   rec._s=norm(rec[1]+' '+rec[2]+' '+rec[3]+' '+rec[0]);"
+       "   stopsMap.set(rec[0]+':'+rec[2],rec);"
+       "   if(!stopsMap.has(String(rec[0])))stopsMap.set(String(rec[0]),rec);"
+       "  });"
+       "  renderSelected();"
+       " }catch(e){}"
+       "}"
+       "document.getElementById('stop-q').addEventListener('input',function(){"
+       " const q=norm(this.value).trim(),res=document.getElementById('stop-res');"
+       " if(!q||!stopsDb){res.style.display='none';res.innerHTML='';return;}"
+       " const toks=q.split(/\\s+/);"
+       " const hits=[];"
+       " for(let i=0;i<stopsDb.length;i++){"
+       "  const rec=stopsDb[i];let ok=true;"
+       "  for(let t of toks){if(rec._s.indexOf(t)===-1){ok=false;break;}}"
+       "  if(ok){"
+       "   let score=0;const nl=norm(rec[1]),ll=norm(rec[2]);"
+       "   if(nl.startsWith(toks[0]))score+=10;"
+       "   if(toks.includes(ll))score+=12;"
+       "   hits.push([score,rec]);"
+       "  }"
+       " }"
+       " hits.sort((a,b)=>b[0]-a[0]);"
+       " const top=hits.slice(0,18);"
+       " res.innerHTML='';"
+       " if(!top.length){res.innerHTML='<div class=\"res-item muted\">Keine Linie gefunden</div>';res.style.display='block';return;}"
+       " top.forEach(([,rec])=>{"
+       "  const el=document.createElement('div');el.className='res-item';"
+       "  const topRow=document.createElement('div');topRow.className='stop-meta';topRow.style.marginTop='0';"
+       "  topRow.appendChild(makeBadge(rec[2]));"
+       "  const nm=document.createElement('span');nm.className='stop-name';nm.style.color='var(--ink)';nm.textContent=rec[1];topRow.appendChild(nm);"
+       "  el.appendChild(topRow);"
+       "  if(rec[3]){const dir=document.createElement('div');dir.className='stop-meta';dir.textContent='\\u2192 '+rec[3];el.appendChild(dir);}"
+       "  el.onclick=()=>{"
+       "   if(selectedRbls.length>=4)return;"
+       "   const id=rec[0]+':'+rec[2];"
+       "   if(!selectedRbls.some(t=>{const x=splitTok(t);return x.rbl===String(rec[0])&&x.line===String(rec[2]);}))selectedRbls.push(id);"
+       "   syncRblInputs();renderSelected();"
+       "   document.getElementById('stop-q').value='';res.style.display='none';"
+       "  };"
+       "  res.appendChild(el);"
+       " });"
+       " res.style.display='block';"
+       "});"
+       "document.getElementById('rbl-manual').addEventListener('input',function(){"
+       " selectedRbls=parseRbls(this.value);"
+       " document.getElementById('rbl-hidden').value=selectedRbls.join(', ');"
+       " renderSelected();"
+       "});"
+       "function toggleSunUI(){document.getElementById('sun-fields').style.display=document.getElementById('sw-sun').checked?'block':'none';}"
+       "function toggleNightUI(){document.getElementById('night-fields').style.display=document.getElementById('sw-night').checked?'block':'none';}"
+       "document.getElementById('cfg-form').addEventListener('submit',async function(e){"
+       " e.preventDefault();"
+       " const btn=document.getElementById('btn-save'),msg=document.getElementById('save-msg');"
+       " btn.disabled=true;btn.textContent='Speichere...';msg.textContent='';"
+       " try{"
+       "  const body=new URLSearchParams(new FormData(this));"
+       "  const r=await fetch('/save',{method:'POST',headers:{'Accept':'application/json'},body});"
+       "  const d=await r.json();"
+       "  if(d.reboot){"
+       "   msg.textContent='WLAN wird gewechselt. Ger\\u00e4t startet neu...';"
+       "   setTimeout(()=>location.reload(),6000);"
+       "  }else{"
+       "   btn.disabled=false;btn.textContent='Speichern';"
+       "   msg.textContent='Gespeichert.';"
+       "   if(d.hostname)document.getElementById('st-host').textContent=d.hostname+'.local';"
+       "   document.getElementById('pass').value='';"
+       "   refreshStatus();"
+       "   setTimeout(()=>{if(msg.textContent==='Gespeichert.')msg.textContent='';},3000);"
+       "  }"
+       " }catch(err){btn.disabled=false;btn.textContent='Speichern';msg.textContent='Fehler beim Speichern.';}"
+       "});"
+       "function resetWifi(){if(confirm('WLAN-Daten l\\u00f6schen und Setup-Modus starten?'))document.getElementById('wifi-reset-form').submit();}"
+       "async function toggleDisp(on){await fetch('/api/display?state='+(on?'on':'off'),{method:'POST'});refreshStatus();}"
+       "function setBright(v){"
+       " document.getElementById('br-val').textContent=v+'%';"
+       " document.getElementById('br-def').value=v;"
+       " clearTimeout(brTimer);"
+       " brTimer=setTimeout(()=>fetch('/api/brightness?v='+encodeURIComponent(v),{method:'POST'}),80);"
+       "}"
+       "async function refreshStatus(){"
+       " try{const r=await fetch('/api/status');const d=await r.json();"
+       "  document.getElementById('sw-disp').checked=!!d.display_on;"
+       "  if(d.time)document.getElementById('st-time').innerHTML=' &middot; '+d.time;"
+       "  document.getElementById('st-mode').innerHTML=(d.in_night&&!d.display_on)?' &middot; Nachtmodus':'';"
+       " }catch(e){}"
+       "}"
+       "async function scanWifi(){"
+       " const btn=document.getElementById('btn-scan'),box=document.getElementById('net-list');"
+       " btn.disabled=true;btn.textContent='Suche...';box.innerHTML='';"
+       " try{"
+       "  const r=await fetch('/api/scan');const nets=await r.json();"
+       "  if(!nets.length){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Keine 2,4 GHz Netze gefunden.</div>';}"
+       "  nets.forEach(n=>{"
+       "   const el=document.createElement('div');el.className='net-item';"
+       "   const l=document.createElement('span');l.textContent=n.ssid+(n.enc?'':' (offen)');"
+       "   const q=n.rssi>-55?'Stark':(n.rssi>-68?'Gut':(n.rssi>-78?'Mittel':'Schwach'));"
+       "   const rt=document.createElement('span');rt.className='muted';rt.textContent=q+' ('+n.rssi+' dBm)';"
+       "   el.appendChild(l);el.appendChild(rt);"
+       "   el.onclick=()=>{document.getElementById('ssid').value=n.ssid;const p=document.getElementById('pass');p.value='';p.focus();};"
+       "   box.appendChild(el);"
+       "  });"
+       " }catch(e){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Scan fehlgeschlagen.</div>';}"
+       " btn.disabled=false;btn.textContent='Erneut suchen';"
+       "}"
+       "loadStops();refreshStatus();setInterval(refreshStatus,5000);"
+       "</script></body></html>";
+  return h;
+}
+
+String BuildTouchLabPage() {
+  String h;
+  h.reserve(4600);
+  h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+       "<title>Touch Lab</title>";
+  h += kCommonCss;
+  h += "</head><body>"
+       "<header><div><h1>Touch Lab</h1>"
+       "<div class='sub' id='cst-status'>Pr&uuml;fe Touch-Hardware...</div></div>"
+       "<a class='back' href='/'>&larr; Zur&uuml;ck</a></header>"
+       "<div class='sec pad'>"
+       "<div class='split' style='margin-bottom:8px;'>"
+       "<span class='muted' id='trig-cnt'>Triggers: 0</span>"
+       "<span class='muted' id='disp-st'>Display: ?</span></div>"
+       "<p class='muted' style='margin:0 0 10px;'>Tippe von au&szlig;en ans Geh&auml;use (besonders entlang der Platinenkante) und beobachte Delta &amp; Peak.</p>"
+       "<button type='button' class='btn-sec' onclick='resetPeaks()'>Baseline &amp; Peaks zur&uuml;cksetzen</button>"
+       "</div>"
+       "<div class='sec pad'><div class='sec-h'>Kombinierte Kante (alle 7 Pins)</div>"
+       "<div class='split'><span>Delta: <b id='c-delta'>0</b></span><span class='muted'>Peak: <b id='c-peak'>0</b></span></div>"
+       "<div class='bar-bg'><div class='bar-fg' id='c-bar' style='width:0%'></div></div>"
+       "</div>"
+       "<div class='sec pad'><div class='sec-h'>Einzelne Pins</div><div id='pins'></div></div>"
+       "<div class='sec pad'><div class='sec-h'>Einstellung testen</div>"
+       "<label>Modus</label><select id='t-mode'>"
+       "<option value='off'>Aus</option>"
+       "<option value='combined'>Alle 7 Rand-Pins (Summe)</option>";
+  for (int i = 0; i < kTouchPinCount; ++i) {
+    String ps = String(kTouchPins[i]);
+    h += "<option value='" + ps + "'>GPIO " + ps + "</option>";
+  }
+  h += "</select>"
+       "<div class='row'><div>"
+       "<label>Schwelle (Delta)</label><input type='number' id='t-thr' min='100' max='50000' value='1200'>"
+       "</div><div>"
+       "<label>Mess-Zyklen</label><select id='t-cyc'>"
+       "<option value='4096'>Standard (0x1000)</option>"
+       "<option value='8192'>Hoch (0x2000)</option>"
+       "<option value='16384'>Sehr hoch (0x4000)</option>"
+       "<option value='24576'>Maximal (0x6000)</option>"
+       "</select></div></div>"
+       "<div class='row' style='margin-top:12px;'>"
+       "<button type='button' class='btn-sec' onclick='applyTouch(false)'>Live testen</button>"
+       "<button type='button' class='btn-pri' onclick='applyTouch(true)'>Speichern</button>"
+       "</div><div class='muted' id='t-msg' style='margin-top:8px;'></div></div>"
+       "<script>"
+       "let initDone=false;"
+       "async function poll(){"
+       " try{"
+       "  const r=await fetch('/api/touch');const d=await r.json();"
+       "  document.getElementById('cst-status').textContent='Touchscreen (CST816S): '+(d.has_cst816s?'erkannt':'nicht vorhanden');"
+       "  document.getElementById('trig-cnt').textContent='Triggers: '+d.triggers+(d.has_cst816s?(' (Screen: '+d.cst_triggers+')'):'');"
+       "  document.getElementById('disp-st').textContent='Display: '+(d.display_on?'An':'Aus');"
+       "  document.getElementById('c-delta').textContent=d.combined_delta;"
+       "  document.getElementById('c-peak').textContent=d.combined_peak;"
+       "  const thr=Math.max(100,d.threshold||1200);"
+       "  document.getElementById('c-bar').style.width=Math.min(100,Math.max(0,d.combined_delta/thr*100))+'%';"
+       "  let html='';"
+       "  d.pins.forEach(p=>{"
+       "   const pct=Math.min(100,Math.max(0,p.delta/thr*100));"
+       "   html+=\"<div style='padding:7px 0;border-bottom:1px solid var(--line);'><div class='split' style='font-size:.84rem;'>\""
+       "     +\"<span><b>GPIO \"+p.pin+\"</b> <span class='muted'>(\"+p.raw+\")</span></span>\""
+       "     +\"<span>&Delta; <b>\"+p.delta+\"</b> <span class='muted'>/ peak \"+p.peak+\"</span></span></div>\""
+       "     +\"<div class='bar-bg'><div class='bar-fg' style='width:\"+pct+\"%'></div></div></div>\";"
+       "  });"
+       "  document.getElementById('pins').innerHTML=html;"
+       "  if(!initDone){"
+       "   document.getElementById('t-mode').value=d.mode;"
+       "   document.getElementById('t-thr').value=d.threshold;"
+       "   document.getElementById('t-cyc').value=String(d.cycles);"
+       "   initDone=true;"
+       "  }"
+       " }catch(e){}"
+       "}"
+       "async function resetPeaks(){await fetch('/api/touch_reset',{method:'POST'});poll();}"
+       "async function applyTouch(save){"
+       " const m=document.getElementById('t-mode').value;"
+       " const t=document.getElementById('t-thr').value;"
+       " const c=document.getElementById('t-cyc').value;"
+       " const r=await fetch('/api/touch_config?mode='+encodeURIComponent(m)+'&thr='+encodeURIComponent(t)+'&cyc='+encodeURIComponent(c)+'&save='+(save?'1':'0'),{method:'POST'});"
+       " document.getElementById('t-msg').textContent=r.ok?(save?'Gespeichert.':'Live aktiv (noch nicht gespeichert).'):'Fehler.';"
+       "}"
+       "poll();setInterval(poll,300);"
+       "</script></body></html>";
+  return h;
+}
+
+String BuildOtaPage() {
+  String h;
+  h.reserve(2400);
+  h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+       "<title>Firmware Update</title>";
+  h += kCommonCss;
+  h += "</head><body>"
+       "<header><div><h1>Firmware Update</h1><div class='sub'>Over-the-Air (.bin)</div></div>"
+       "<a class='back' href='/'>&larr; Zur&uuml;ck</a></header>"
+       "<div class='sec pad'>"
+       "<input type='file' id='fw' accept='.bin' style='margin-bottom:10px;'>"
+       "<button type='button' class='btn-pri' id='btn-up' onclick='uploadFw()'>Hochladen</button>"
+       "<div class='bar-bg' style='margin-top:12px;'><div class='bar-fg' id='pbar' style='width:0%'></div></div>"
+       "<div class='muted' id='msg' style='margin-top:8px;'></div>"
+       "</div>"
+       "<script>"
+       "function uploadFw(){"
+       " const f=document.getElementById('fw').files[0];"
+       " if(!f){alert('Bitte .bin Datei auswaehlen.');return;}"
+       " const btn=document.getElementById('btn-up'),msg=document.getElementById('msg'),bar=document.getElementById('pbar');"
+       " btn.disabled=true;msg.textContent='Lade hoch...';"
+       " const fd=new FormData();fd.append('firmware',f);"
+       " const xhr=new XMLHttpRequest();"
+       " xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';msg.textContent='Upload: '+p+'%';}};"
+       " xhr.onload=()=>{if(xhr.status===200){bar.style.width='100%';msg.textContent='Fertig. Neustart...';setTimeout(()=>location.href='/',6000);}else{msg.textContent='Fehler: '+xhr.responseText;btn.disabled=false;}};"
+       " xhr.onerror=()=>{msg.textContent='Verbindungsfehler.';btn.disabled=false;};"
+       " xhr.open('POST','/update');xhr.send(fd);"
+       "}"
+       "</script></body></html>";
+  return h;
+}
+
+
+static String BuildWifiScanJson() {
+  int n = WiFi.scanNetworks(false, false, false, 150);
+  struct NetInfo {
+    String ssid;
+    int32_t rssi;
+    bool enc;
+  };
+  std::map<String, NetInfo> dedup;
+  for (int i = 0; i < n; ++i) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.isEmpty()) continue;
+    int32_t rssi = WiFi.RSSI(i);
+    bool enc = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+    auto it = dedup.find(ssid);
+    if (it == dedup.end() || rssi > it->second.rssi) {
+      dedup[ssid] = { ssid, rssi, enc };
+    }
+  }
+  WiFi.scanDelete();
+
+  std::vector<NetInfo> nets;
+  for (const auto& kv : dedup) nets.push_back(kv.second);
+  std::sort(nets.begin(), nets.end(), [](const NetInfo& a, const NetInfo& b) {
+    return a.rssi > b.rssi;
+  });
+
+  DynamicJsonDocument doc(4096);
+  JsonArray arr = doc.to<JsonArray>();
+  for (size_t i = 0; i < nets.size() && i < 20; ++i) {
+    JsonObject o = arr.createNestedObject();
+    o["ssid"] = nets[i].ssid;
+    o["rssi"] = nets[i].rssi;
+    o["enc"] = nets[i].enc;
+  }
+  String out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static void SaveWifiCredentials(const String& ssid, const String& pass) {
+  Preferences prefs;
+  if (prefs.begin("wl_wifi", false)) {
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    prefs.end();
+  }
+}
+
+static bool LoadSavedWifi(String& ssid, String& pass) {
+  Preferences prefs;
+  if (prefs.begin("wl_wifi", true)) {
+    ssid = prefs.getString("ssid", "");
+    pass = prefs.getString("pass", "");
+    prefs.end();
+  }
+  if (ssid.length() > 0) return true;
+
+  // Fallback migration if WiFi credentials were saved previously by WiFiManager
+  WiFi.mode(WIFI_STA);
+  String legacy_ssid = WiFi.SSID();
+  String legacy_pass = WiFi.psk();
+  if (legacy_ssid.length() > 0) {
+    ssid = legacy_ssid;
+    pass = legacy_pass;
+    SaveWifiCredentials(ssid, pass);
+    return true;
+  }
+  return false;
+}
+
+static void ClearWifiCredentials() {
+  Preferences prefs;
+  if (prefs.begin("wl_wifi", false)) {
+    prefs.clear();
+    prefs.end();
+  }
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+}
+
+static String BuildApSetupPage() {
+  const Config& cfg = global_settings.GetConfig();
+  String h;
+  h.reserve(6500);
+  h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+       "<title>Wiener Linien Setup</title>";
+  h += kCommonCss;
+  h += "</head><body>"
+       "<header><div><h1>Wiener Linien</h1>"
+       "<div class='sub'>Ersteinrichtung &middot; nur 2,4 GHz WLAN</div></div></header>"
+       "<form method='POST' action='/ap_save'>"
+       "<div class='sec pad'><div class='sec-h'>1. WLAN w&auml;hlen</div>"
+       "<button type='button' class='btn-sec' id='btn-scan' onclick='scanWifi()'>Netzwerke suchen</button>"
+       "<div id='net-list'></div>"
+       "<label>WLAN-Name (SSID)</label>"
+       "<input id='ssid' name='ssid' required placeholder='2,4 GHz WLAN-Name'>"
+       "<label>Passwort</label>"
+       "<div class='pw-wrap'><input id='pass' type='password' name='pass' autocomplete='current-password' placeholder='WLAN-Passwort'>"
+       "<button type='button' class='pw-eye' onclick='togglePw(this)' aria-label='Passwort anzeigen' title='Passwort anzeigen'></button></div>"
+       "</div>"
+       "<div class='sec pad'><div class='sec-h'>2. Haltestelle (optional)</div>"
+       "<div id='selected-stops' style='margin-bottom:10px;'></div>"
+       "<input type='search' id='stop-q' placeholder='Haltestelle oder Linie suchen (z.B. Karlsplatz, 49)...' autocomplete='off'>"
+       "<div id='stop-res' class='res-box'></div>"
+       "<input type='hidden' name='rbl' id='rbl-hidden' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
+       "</div>"
+       "<button type='submit' class='btn-pri'>Verbinden</button>"
+       "</form>"
+       "<script>"
+       "let stopsDb=null,stopsMap=new Map(),selectedRbls=[];"
+       "const EYE_SHOW='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';"
+       "const EYE_HIDE='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94\"/><path d=\"M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.49\"/><line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';"
+       "document.querySelectorAll('.pw-eye').forEach(b=>b.innerHTML=EYE_SHOW);"
+       "function togglePw(btn){const inp=btn.previousElementSibling;const show=inp.type==='password';inp.type=show?'text':'password';btn.innerHTML=show?EYE_HIDE:EYE_SHOW;}"
+       "function makeBadge(l){"
+       " const b=document.createElement('span');b.className='badge';b.textContent=l;"
+       " const u=l.trim().toUpperCase();"
+       " const m={U1:'#e3000f',U2:'#a862a4',U3:'#ef7c00',U4:'#00963f',U5:'#008f95',U6:'#9d6830',LB:'#005ca9',WLB:'#005ca9'};"
+       " if(m[u]){b.style.background=m[u];}"
+       " else if(/^N\\d/.test(u)){b.style.background='#0f265c';b.style.color='#ffd43b';}"
+       " else if(/[AB]R?$/.test(u)){b.style.background='#1b5e9e';}"
+       " else{b.style.background='#c8102e';}"
+       " return b;"
+       "}"
+       "function norm(s){return(s||'').toLowerCase().replace(/\\u00e4/g,'a').replace(/\\u00f6/g,'o').replace(/\\u00fc/g,'u').replace(/\\u00df/g,'ss');}"
+       "function parseRbls(str){return(str||'').split(/[,;]+/).map(s=>s.trim()).filter(Boolean);}"
+       "function syncRbl(){document.getElementById('rbl-hidden').value=selectedRbls.join(', ');}"
+       "function renderSelected(){"
+       " const box=document.getElementById('selected-stops');"
+       " if(!selectedRbls.length){box.innerHTML='<div class=\"muted\">Kannst du auch sp\\u00e4ter einstellen.</div>';return;}"
+       " box.innerHTML='';"
+       " selectedRbls.forEach((tok,idx)=>{"
+       "  const p=(tok||'').split(':');"
+       "  const rec=stopsMap.get((p[0]||'')+':'+(p[1]||''))||stopsMap.get(p[0]||'');"
+       "  const row=document.createElement('div');row.className='stop-item';"
+       "  const info=document.createElement('div');"
+       "  if(rec){"
+       "   const top=document.createElement('div');top.className='stop-meta';top.style.marginTop='0';"
+       "   top.appendChild(makeBadge(rec[2]));"
+       "   const nm=document.createElement('span');nm.className='stop-name';nm.style.color='var(--ink)';nm.textContent=rec[1];top.appendChild(nm);"
+       "   info.appendChild(top);"
+       "   if(rec[3]){const dir=document.createElement('div');dir.className='stop-meta';dir.textContent='\\u2192 '+rec[3];info.appendChild(dir);}"
+       "  }else{const nm=document.createElement('div');nm.className='stop-name';nm.textContent=tok;info.appendChild(nm);}"
+       "  const rm=document.createElement('button');rm.type='button';rm.className='rm';rm.innerHTML='&times;';"
+       "  rm.onclick=()=>{selectedRbls.splice(idx,1);syncRbl();renderSelected();};"
+       "  row.appendChild(info);row.appendChild(rm);box.appendChild(row);"
+       " });"
+       "}"
+       "async function loadStops(){"
+       " selectedRbls=parseRbls(document.getElementById('rbl-hidden').value);renderSelected();"
+       " try{const r=await fetch('/api/stops.json?v=2');stopsDb=await r.json();"
+       "  stopsDb.forEach(rec=>{rec._s=norm(rec[1]+' '+rec[2]+' '+rec[3]+' '+rec[0]);stopsMap.set(rec[0]+':'+rec[2],rec);if(!stopsMap.has(String(rec[0])))stopsMap.set(String(rec[0]),rec);});"
+       "  renderSelected();"
+       " }catch(e){}"
+       "}"
+       "document.getElementById('stop-q').addEventListener('input',function(){"
+       " const q=norm(this.value).trim(),res=document.getElementById('stop-res');"
+       " if(!q||!stopsDb){res.style.display='none';res.innerHTML='';return;}"
+       " const toks=q.split(/\\s+/),hits=[];"
+       " for(let i=0;i<stopsDb.length;i++){"
+       "  const rec=stopsDb[i];let ok=true;"
+       "  for(let t of toks){if(rec._s.indexOf(t)===-1){ok=false;break;}}"
+       "  if(ok){let sc=0;if(norm(rec[1]).startsWith(toks[0]))sc+=10;if(toks.includes(norm(rec[2])))sc+=12;hits.push([sc,rec]);}"
+       " }"
+       " hits.sort((a,b)=>b[0]-a[0]);const top=hits.slice(0,15);res.innerHTML='';"
+       " if(!top.length){res.innerHTML='<div class=\"res-item muted\">Keine Linie gefunden</div>';res.style.display='block';return;}"
+       " top.forEach(([,rec])=>{"
+       "  const el=document.createElement('div');el.className='res-item';"
+       "  const topRow=document.createElement('div');topRow.className='stop-meta';topRow.style.marginTop='0';"
+       "  topRow.appendChild(makeBadge(rec[2]));"
+       "  const nm=document.createElement('span');nm.className='stop-name';nm.style.color='var(--ink)';nm.textContent=rec[1];topRow.appendChild(nm);"
+       "  el.appendChild(topRow);"
+       "  if(rec[3]){const dir=document.createElement('div');dir.className='stop-meta';dir.textContent='\\u2192 '+rec[3];el.appendChild(dir);}"
+       "  el.onclick=()=>{if(selectedRbls.length>=4)return;const id=rec[0]+':'+rec[2];if(!selectedRbls.includes(id))selectedRbls.push(id);syncRbl();renderSelected();document.getElementById('stop-q').value='';res.style.display='none';};"
+       "  res.appendChild(el);"
+       " });"
+       " res.style.display='block';"
+       "});"
+       "async function scanWifi(){"
+       " const btn=document.getElementById('btn-scan'),box=document.getElementById('net-list');"
+       " btn.disabled=true;btn.textContent='Suche...';box.innerHTML='';"
+       " try{"
+       "  const r=await fetch('/api/scan');const nets=await r.json();"
+       "  if(!nets.length){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Keine 2,4 GHz Netze gefunden.</div>';}"
+       "  nets.forEach(n=>{"
+       "   const el=document.createElement('div');el.className='net-item';"
+       "   const l=document.createElement('span');l.textContent=n.ssid+(n.enc?'':' (offen)');"
+       "   const q=n.rssi>-55?'Stark':(n.rssi>-68?'Gut':(n.rssi>-78?'Mittel':'Schwach'));"
+       "   const rt=document.createElement('span');rt.className='muted';rt.textContent=q;"
+       "   el.appendChild(l);el.appendChild(rt);"
+       "   el.onclick=()=>{document.getElementById('ssid').value=n.ssid;const p=document.getElementById('pass');p.value='';p.focus();};"
+       "   box.appendChild(el);"
+       "  });"
+       " }catch(e){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Scan fehlgeschlagen.</div>';}"
+       " btn.disabled=false;btn.textContent='Erneut suchen';"
+       "}"
+       "loadStops();scanWifi();"
+       "</script></body></html>";
+  return h;
+}
+
+void StartSettingsServer() {
+  String host = GetHostname();
+  if (MDNS.begin(host.c_str())) {
+    MDNS.addService("http", "tcp", 80);
+    Serial.println("Settings: http://" + host + ".local/");
+  }
+  Serial.print("Settings: http://");
+  Serial.println(WiFi.localIP());
+
+  settingsServer.on("/", HTTP_GET, []() {
+    settingsServer.send(200, "text/html", BuildSettingsPage());
+  });
+
+  settingsServer.on("/touch", HTTP_GET, []() {
+    settingsServer.send(200, "text/html", BuildTouchLabPage());
+  });
+
+  settingsServer.on("/update", HTTP_GET, []() {
+    settingsServer.send(200, "text/html", BuildOtaPage());
+  });
+
+  // Embedded gzipped Vienna stop database (4,374 realtime stops, streamed from flash)
+  settingsServer.on("/api/stops.json", HTTP_GET, []() {
+    settingsServer.sendHeader("Content-Encoding", "gzip");
+    settingsServer.sendHeader("Cache-Control", "public, max-age=3600");
+    settingsServer.send_P(200, "application/json", (const char*)kStopsJsonGz, kStopsJsonGzLen);
+  });
+
+  // Live status JSON
+  settingsServer.on("/api/status", HTTP_GET, []() {
+    StaticJsonDocument<512> doc;
+    bool disp_on = (ComputeTargetBrightness() > 0);
+    bool in_night = IsInNightWindow();
+    doc["display_on"] = disp_on;
+    doc["brightness"] = (int)g_live_brightness;
+    doc["target_brightness"] = (int)ComputeTargetBrightness();
+    doc["in_night"] = in_night;
+    doc["manual_off"] = (bool)g_manual_off;
+    doc["time"] = GetFormattedTime();
+    doc["rssi"] = WiFi.RSSI();
+    doc["ip"] = WiFi.localIP().toString();
+    doc["hostname"] = GetHostname();
+    doc["heap"] = ESP.getFreeHeap();
+    doc["uptime_s"] = millis() / 1000;
+
+    String state_txt = disp_on ? "An" : "Aus";
+    if (g_manual_off) state_txt = "Manuell ausgeschaltet";
+    else if (in_night && disp_on) state_txt = "Nachtmodus (voruebergehend aktiv / gedimmt)";
+    else if (in_night && !disp_on) state_txt = "Nachtmodus (schlaeft)";
+    doc["state_text"] = state_txt;
+
+    String out;
+    serializeJson(doc, out);
+    settingsServer.send(200, "application/json", out);
+  });
+
+  // Instant display toggle (no reboot)
+  settingsServer.on("/api/display", HTTP_POST, []() {
+    if (settingsServer.hasArg("state")) {
+      String st = settingsServer.arg("state");
+      if (st == "off" || st == "0") g_manual_off = true;
+      else WakeDisplayIfNight();
     } else {
-      if (consecutiveLowReads > soft_threshold
-          && consecutiveLowReads <= hard_threshold) {
-        // Perform softReset here
-        Serial.println("SOFT RESETTING");
-        WiFiManager wifiManager;
-        wifiManager.resetSettings();
+      ToggleDisplayFromInput();
+    }
+    settingsServer.send(200, "application/json",
+                        String("{\"display_on\":") + (ComputeTargetBrightness() > 0 ? "true}" : "false}"));
+  });
 
+  // Live brightness slider (no reboot)
+  settingsServer.on("/api/brightness", HTTP_POST, []() {
+    if (settingsServer.hasArg("v")) {
+      int v = constrain(settingsServer.arg("v").toInt(), 5, 100);
+      g_live_brightness = static_cast<uint8_t>(v);
+      g_manual_bright_override = true;
+      g_manual_off = false;
+    }
+    settingsServer.send(200, "application/json",
+                        "{\"brightness\":" + String(g_live_brightness) + "}");
+  });
+
+  // Clickable Wi-Fi 2.4 GHz network scanner
+  settingsServer.on("/api/scan", HTTP_GET, []() {
+    settingsServer.send(200, "application/json", BuildWifiScanJson());
+  });
+
+  // Live Touch Lab diagnostics JSON
+  settingsServer.on("/api/touch", HTTP_GET, []() {
+    StaticJsonDocument<1536> doc;
+    if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      doc["has_cst816s"] = g_touch.has_cst816s;
+      doc["combined_delta"] = g_touch.combined_delta;
+      doc["combined_peak"] = g_touch.combined_peak;
+      doc["triggers"] = g_touch.trigger_count;
+      doc["cst_triggers"] = g_touch.cst_trigger_count;
+      doc["mode"] = g_touch.active_mode;
+      doc["threshold"] = g_touch.active_threshold;
+      doc["cycles"] = g_touch.active_cycles;
+      doc["display_on"] = (ComputeTargetBrightness() > 0);
+      JsonArray pins = doc.createNestedArray("pins");
+      for (int i = 0; i < kTouchPinCount; ++i) {
+        JsonObject p = pins.createNestedObject();
+        p["pin"] = kTouchPins[i];
+        p["raw"] = g_touch.raw[i];
+        p["base"] = (uint32_t)g_touch.baseline[i];
+        p["delta"] = g_touch.delta[i];
+        p["peak"] = g_touch.peak[i];
+      }
+      xSemaphoreGive(touchMutex);
+    }
+    String out;
+    serializeJson(doc, out);
+    settingsServer.send(200, "application/json", out);
+  });
+
+  settingsServer.on("/api/touch_reset", HTTP_POST, []() {
+    if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      g_touch.recalibrate_requested = true;
+      xSemaphoreGive(touchMutex);
+    }
+    settingsServer.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  settingsServer.on("/api/touch_config", HTTP_POST, []() {
+    Config cfg = global_settings.GetConfig();
+    if (settingsServer.hasArg("mode")) cfg.SetTouchMode(settingsServer.arg("mode"));
+    if (settingsServer.hasArg("thr")) cfg.SetTouchThreshold(settingsServer.arg("thr").toInt());
+    if (settingsServer.hasArg("cyc")) cfg.SetTouchCycles(settingsServer.arg("cyc").toInt());
+
+    if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      g_touch.active_mode = cfg.GetTouchMode();
+      g_touch.active_threshold = cfg.GetTouchThreshold();
+      if (g_touch.active_cycles != cfg.GetTouchCycles()) {
+        g_touch.active_cycles = cfg.GetTouchCycles();
+        g_touch.cycles_dirty = true;
+        g_touch.recalibrate_requested = true;
+      }
+      xSemaphoreGive(touchMutex);
+    }
+    if (settingsServer.arg("save") == "1") {
+      global_settings.SetConfig(cfg);
+    }
+    settingsServer.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  // Save settings live (reboots ONLY when Wi-Fi credentials actually changed)
+  settingsServer.on("/save", HTTP_POST, []() {
+    Config old_config = global_settings.GetConfig();
+    Config new_config = old_config;
+    new_config.SetLinesRBL(settingsServer.arg("rbl"));
+    new_config.SetLinesCount(settingsServer.arg("count"));
+    new_config.SetLinesFilter(settingsServer.arg("filter"));
+    new_config.SetTextColor(settingsServer.arg("text_color"));
+    new_config.SetHostname(settingsServer.arg("hostname"));
+    new_config.SetRotation(settingsServer.arg("rotation").toInt());
+    new_config.SetBrightness(settingsServer.arg("brightness").toInt());
+    new_config.SetNightEnabled(settingsServer.hasArg("night_enabled"));
+    new_config.SetNightStart(settingsServer.arg("night_start"));
+    new_config.SetNightEnd(settingsServer.arg("night_end"));
+    new_config.SetNightBrightness(settingsServer.arg("night_brightness").toInt());
+    new_config.SetNightWakeMin(settingsServer.arg("night_wake_min").toInt());
+    new_config.SetSunsetDimEnabled(settingsServer.hasArg("sunset_dim_enabled"));
+    if (settingsServer.hasArg("sunset_brightness")) new_config.SetSunsetBrightness(settingsServer.arg("sunset_brightness").toInt());
+    if (settingsServer.hasArg("font_style")) new_config.SetFontStyle(settingsServer.arg("font_style"));
+    if (settingsServer.hasArg("touch_mode")) new_config.SetTouchMode(settingsServer.arg("touch_mode"));
+    if (settingsServer.hasArg("touch_threshold")) new_config.SetTouchThreshold(settingsServer.arg("touch_threshold").toInt());
+    if (settingsServer.hasArg("touch_cycles")) new_config.SetTouchCycles(settingsServer.arg("touch_cycles").toInt());
+
+    global_settings.SetConfig(new_config);
+
+    // Apply live display, brightness, touch & mDNS changes immediately
+    g_text_color = HexToColor565(new_config.GetTextColorAsString());
+    g_live_brightness = static_cast<uint8_t>(new_config.GetBrightness());
+    g_manual_bright_override = false;
+
+    if (touchMutex && xSemaphoreTake(touchMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+      g_touch.active_mode = new_config.GetTouchMode();
+      g_touch.active_threshold = new_config.GetTouchThreshold();
+      if (g_touch.active_cycles != new_config.GetTouchCycles()) {
+        g_touch.active_cycles = new_config.GetTouchCycles();
+        g_touch.cycles_dirty = true;
+        g_touch.recalibrate_requested = true;
+      }
+      xSemaphoreGive(touchMutex);
+    }
+
+    if (old_config.GetHostnameRaw() != new_config.GetHostnameRaw()) {
+      MDNS.end();
+      String new_host = GetHostname();
+      if (MDNS.begin(new_host.c_str())) {
+        MDNS.addService("http", "tcp", 80);
+      }
+    }
+
+    bool rbl_or_filter_changed =
+      (old_config.GetLinesRblAsString() != new_config.GetLinesRblAsString())
+      || (old_config.GetLinesFilterAsString() != new_config.GetLinesFilterAsString())
+      || (old_config.GetLinesCountAsInt() != new_config.GetLinesCountAsInt());
+
+    bool visual_changed =
+      (old_config.GetLinesCountAsInt() != new_config.GetLinesCountAsInt())
+      || (old_config.GetRotation() != new_config.GetRotation())
+      || (old_config.GetTextColorAsString() != new_config.GetTextColorAsString())
+      || (old_config.GetFontStyle() != new_config.GetFontStyle());
+
+    if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (visual_changed) {
+        g_apply_display_config = true;
+      }
+      if (rbl_or_filter_changed) {
+        if (pTraficManager) pTraficManager->clearDepartures();
+        g_status_message = new_config.GetLinesRblAsString().isEmpty()
+          ? "Keine Haltestelle"
+          : "Lade Abfahrten...";
+        g_force_immediate_fetch = true;
+      }
+      xSemaphoreGive(dataMutex);
+    }
+
+    String ssid = settingsServer.arg("ssid");
+    ssid.trim();
+    String pass = settingsServer.arg("pass");
+    bool wifi_changed = ssid.length() > 0 && (ssid != WiFi.SSID() || pass.length() > 0);
+    if (wifi_changed) {
+      String cur_ssid, cur_pass;
+      LoadSavedWifi(cur_ssid, cur_pass);
+      SaveWifiCredentials(ssid, pass.length() > 0 ? pass : cur_pass);
+      settingsServer.send(200, "application/json",
+                          "{\"ok\":true,\"reboot\":true,\"hostname\":\"" + GetHostname() + "\"}");
+      delay(800);
+      ESP.restart();
+      return;
+    }
+
+    settingsServer.send(200, "application/json",
+                        "{\"ok\":true,\"reboot\":false,\"hostname\":\"" + GetHostname() + "\"}");
+  });
+
+  // Reset Wi-Fi -> AP setup portal
+  settingsServer.on("/wifi_reset", HTTP_POST, []() {
+    settingsServer.send(200, "text/html",
+      "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      "<style>body{font-family:-apple-system,sans-serif;background:#f6f6f4;color:#18181b;text-align:center;margin-top:4em;}</style></head>"
+      "<body><p>WLAN gel&ouml;scht. Setup-Modus startet&hellip;</p></body></html>");
+    delay(800);
+    ClearWifiCredentials();
+    ESP.restart();
+  });
+
+  // Web OTA upload handler (works from browser AND `make ota`)
+  settingsServer.on(
+    "/update", HTTP_POST,
+    []() {
+      bool ok = !Update.hasError();
+      g_ota_in_progress = false;
+      settingsServer.sendHeader("Connection", "close");
+      settingsServer.send(ok ? 200 : 500, "text/plain", ok ? "OK - Rebooting" : "OTA Failed");
+      if (ok) {
+        delay(600);
         ESP.restart();
       }
-      consecutiveLowReads = 0;  // Reset the consecutive LOW reads counter
+    },
+    []() {
+      HTTPUpload& upload = settingsServer.upload();
+      if (upload.status == UPLOAD_FILE_START) {
+        Serial.printf("OTA Start: %s\n", upload.filename.c_str());
+        g_ota_in_progress = true;
+        g_ota_progress_pct = 0;
+        g_manual_off = false;
+        if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+          Update.printError(Serial);
+        }
+      } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+          Update.printError(Serial);
+        }
+        if (upload.totalSize > 0) {
+          g_ota_progress_pct = min(99, (int)((upload.totalSize / 1024) % 100));
+        }
+      } else if (upload.status == UPLOAD_FILE_END) {
+        if (Update.end(true)) {
+          g_ota_progress_pct = 100;
+          Serial.printf("OTA Success: %u bytes\n", upload.totalSize);
+        } else {
+          Update.printError(Serial);
+          g_ota_in_progress = false;
+        }
+      } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        Update.end();
+        g_ota_in_progress = false;
+        Serial.println("OTA Aborted");
+      }
+    });
+
+  settingsServer.begin();
+}
+
+
+//////////////////////////// Startup & Captive Portal ////////////////////////////
+
+void WiFiManagerTask(bool force_portal) {
+  String saved_ssid, saved_pass;
+  bool has_saved = !force_portal && LoadSavedWifi(saved_ssid, saved_pass);
+
+  if (has_saved) {
+    tft.fillScreen(TFT_BG);
+    tft.setTextColor(TFT_TEXT, TFT_BG);
+    tft.setTextDatum(MC_DATUM);
+    tft.drawString("Verbinde WLAN...", tft.width() / 2, tft.height() / 2 - 12, 4);
+    tft.drawString(saved_ssid, tft.width() / 2, tft.height() / 2 + 18, 2);
+    tft.setTextDatum(TL_DATUM);
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(GetHostname().c_str());
+    WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
+
+    unsigned long start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000) {
+      delay(200);
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+      tft.fillScreen(TFT_BG);
+      return;
+    }
+    Serial.println("Saved Wi-Fi unreachable, opening AP setup portal...");
+  }
+
+  // Start clean unified AP setup portal (WIFI_AP_STA so /api/scan works live)
+  String apSsid = StringDatabase::GetWiFissid();
+  String apPass = StringDatabase::GetWiFiPassword();
+
+  WiFi.disconnect(false);
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(apSsid.c_str(), apPass.c_str());
+  delay(200);
+  IPAddress apIP = WiFi.softAPIP();
+
+  tft.fillScreen(TFT_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_TEXT, TFT_BG);
+  tft.drawString("WLAN Setup", 10, 10, 4);
+  tft.drawString("WLAN: " + apSsid, 10, 46, 4);
+  tft.drawString("Pass: " + apPass, 10, 78, 4);
+  tft.drawString("http://" + apIP.toString(), 10, 120, 4);
+
+  DNSServer dnsServer;
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+  dnsServer.start(53, "*", apIP);
+
+  WebServer apServer(80);
+  unsigned long last_activity_ms = millis();
+
+  auto sendCaptiveRedirect = [&]() {
+    last_activity_ms = millis();
+    apServer.sendHeader("Location", "http://" + apIP.toString() + "/", true);
+    apServer.send(302, "text/plain", "");
+  };
+
+  apServer.on("/", HTTP_GET, [&]() {
+    last_activity_ms = millis();
+    apServer.send(200, "text/html", BuildApSetupPage());
+  });
+
+  apServer.on("/api/scan", HTTP_GET, [&]() {
+    last_activity_ms = millis();
+    apServer.send(200, "application/json", BuildWifiScanJson());
+  });
+
+  apServer.on("/api/stops.json", HTTP_GET, [&]() {
+    last_activity_ms = millis();
+    apServer.sendHeader("Content-Encoding", "gzip");
+    apServer.sendHeader("Cache-Control", "public, max-age=86400");
+    apServer.send_P(200, "application/json", (const char*)kStopsJsonGz, kStopsJsonGzLen);
+  });
+
+  apServer.on("/ap_save", HTTP_POST, [&]() {
+    last_activity_ms = millis();
+    String ssid = apServer.arg("ssid");
+    ssid.trim();
+    String pass = apServer.arg("pass");
+    String rbl = apServer.arg("rbl");
+    rbl.trim();
+
+    if (ssid.isEmpty()) {
+      apServer.send(400, "text/plain", "SSID fehlt");
+      return;
+    }
+
+    SaveWifiCredentials(ssid, pass);
+
+    if (rbl.length() > 0) {
+      Config cfg = global_settings.GetConfig();
+      cfg.SetLinesRBL(rbl);
+      global_settings.SetConfig(cfg);
+    }
+
+    apServer.send(200, "text/html",
+      "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      "<style>body{font-family:-apple-system,sans-serif;background:#f6f6f4;color:#18181b;text-align:center;margin-top:4em;padding:0 16px;}</style></head>"
+      "<body><p><b>Gespeichert.</b></p><p>Monitor verbindet sich jetzt mit <b>"
+      + HtmlEscape(ssid) + "</b>. Die Adresse erscheint gleich am Display.</p></body></html>");
+    delay(1200);
+    ESP.restart();
+  });
+
+  // Captive portal probe endpoints for Android, iOS, macOS, Windows & GNOME Linux
+  apServer.on("/generate_204", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/gen_204", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/hotspot-detect.html", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/library/test/success.html", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/connecttest.txt", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/ncsi.txt", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/check_network_status.txt", HTTP_GET, sendCaptiveRedirect);
+  apServer.on("/canonical.html", HTTP_GET, sendCaptiveRedirect);
+  apServer.onNotFound(sendCaptiveRedirect);
+
+  apServer.begin();
+  Serial.println("AP setup portal ready at http://" + apIP.toString());
+
+  unsigned long last_retry_ms = millis();
+  while (true) {
+    dnsServer.processNextRequest();
+    apServer.handleClient();
+
+    // If a saved Wi-Fi exists and nobody is connected to the AP, silently retry
+    // every 20s and seamlessly exit AP mode the moment the saved Wi-Fi returns!
+    if (has_saved) {
+      if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("Saved Wi-Fi reconnected from AP mode!");
+        apServer.stop();
+        dnsServer.stop();
+        WiFi.softAPdisconnect(true);
+        WiFi.mode(WIFI_STA);
+        tft.fillScreen(TFT_BG);
+        return;
+      }
+      if (WiFi.softAPgetStationNum() == 0 && (millis() - last_retry_ms >= 20000UL)) {
+        last_retry_ms = millis();
+        Serial.println("Retrying saved Wi-Fi in background...");
+        WiFi.setHostname(GetHostname().c_str());
+        WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
+      }
+    }
+    delay(5);
+  }
+}
+
+void ShowStartupInfoScreen(bool show_countdown) {
+  String ip = WiFi.localIP().toString();
+  bool has_config = global_settings.GetConfig().GetLinesRblAsString().length() > 0;
+  if (!has_config) show_countdown = true;
+  if (!show_countdown) return;
+
+  tft.fillScreen(TFT_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(TFT_TEXT, TFT_BG);
+  tft.setTextPadding(tft.width());
+  tft.drawString(has_config ? "Einstellungen:" : "Noch keine Config!", 6, 6, 4);
+  tft.drawString(GetHostname() + ".local", 6, 40, 4);
+  tft.drawString("IP: " + ip, 6, 76, 2);
+
+  if (!has_config) {
+    tft.drawString("Im Browser oeffnen und", 6, 108, 2);
+    tft.drawString("Haltestelle auswaehlen.", 6, 128, 2);
+    while (global_settings.GetConfig().GetLinesRblAsString().isEmpty()) {
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    tft.setTextPadding(0);
+    tft.fillScreen(TFT_BG);
+    return;
+  }
+
+  for (int i = 8; i > 0; i--) {
+    tft.drawString("Start in " + String(i) + " s", 6, 120, 4);
+    vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+  tft.setTextPadding(0);
+  tft.fillScreen(TFT_BG);
+}
+
+
+//////////////////////////// FreeRTOS Tasks ////////////////////////////
+
+void WebServerTask(void* pvParameters) {
+  while (true) {
+    settingsServer.handleClient();
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+void UpdateDataTask(void* pvParameters) {
+  const int delay_planned_ms = global_settings.ms_task_delay_data_update;
+  int consecutive_errors = 0;
+
+  while (true) {
+    if (g_ota_in_progress) {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+
+    // Pause API polling while display is sleeping at night / manually off
+    if (g_display_is_asleep && !g_force_immediate_fetch) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    g_force_immediate_fetch = false;
+
+    unsigned long t_start = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("WiFi disconnected, reconnecting...");
+      consecutive_errors = 0;
+      if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+        g_status_message = "WLAN getrennt...";
+        pTraficManager->clearDepartures();
+        xSemaphoreGive(dataMutex);
+      }
+      WiFi.reconnect();
+      for (int waited = 0; waited < 8000; waited += 250) {
+        if (WiFi.status() == WL_CONNECTED || g_ota_in_progress) break;
+        vTaskDelay(pdMS_TO_TICKS(250));
+      }
+      continue;
+    }
+
+    const Config cfg = global_settings.GetConfig();
+    int httpCode = 0;
+    String payload = GetJson(cfg.GetLinesRblAsString(), httpCode);
+
+    if (httpCode == HTTP_CODE_OK && payload.length() > 0) {
+      consecutive_errors = 0;
+      std::vector<DepartureItem> deps = GetDeparturesFromJson(payload);
+      deps = GetFilteredDepartures(deps, cfg.GetLinesFilterAsString());
+
+      if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+        if (deps.empty()) {
+          g_status_message = "Keine Abfahrten";
+          pTraficManager->clearDepartures();
+        } else {
+          g_status_message = "";
+          pTraficManager->update(deps);
+        }
+        xSemaphoreGive(dataMutex);
+      }
+    } else if (WiFi.status() == WL_CONNECTED) {
+      consecutive_errors++;
+      if (consecutive_errors >= 2) {
+        if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+          g_status_message = "API Fehler (" + String(httpCode) + ")";
+          pTraficManager->clearDepartures();
+          xSemaphoreGive(dataMutex);
+        }
+      }
+    }
+
+    unsigned long elapsed = millis() - t_start;
+    // Polite backoff on consecutive errors: 30s -> 60s -> 120s max
+    int backoff_mult = (consecutive_errors >= 3) ? 4 : ((consecutive_errors >= 1) ? 2 : 1);
+    int target_wait = delay_planned_ms * backoff_mult;
+    int wait_ms = max(2000, target_wait - (int)elapsed);
+
+    // Wait in small slices so waking from sleep or saving settings triggers instantly
+    for (int waited = 0; waited < wait_ms; waited += 250) {
+      if (g_force_immediate_fetch || g_ota_in_progress) break;
+      vTaskDelay(pdMS_TO_TICKS(250));
+    }
+  }
+}
+
+void ScreenUpdateTask(void* pvParameters) {
+  const int delay_ms = global_settings.ms_task_delay_screen_update;
+  float applied_bright = -1.0f;
+  bool prev_in_night = false;
+
+  while (true) {
+    // Automatically clear manual overrides in the morning when night window ends
+    bool cur_in_night = IsInNightWindow();
+    if (prev_in_night && !cur_in_night) {
+      g_manual_off = false;
+      g_manual_bright_override = false;
+      g_night_wake_until_ms = 0;
+      g_force_immediate_fetch = true;
+    }
+    prev_in_night = cur_in_night;
+
+    if (g_ota_in_progress) {
+      if (g_display_is_asleep) {
+        tft.writecommand(0x11);
+        vTaskDelay(pdMS_TO_TICKS(120));
+        tft.writecommand(0x29);
+        g_display_is_asleep = false;
+      }
+      if (fabsf(applied_bright - 80.0f) > 0.5f) {
+        SetBacklightFloat(80.0f);
+        applied_bright = 80.0f;
+      }
+      if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        pTraficManager->drawStatusScreen("Firmware Update...");
+        xSemaphoreGive(dataMutex);
+      }
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+
+    float target_bright = ComputeTargetBrightnessFloat();
+
+    if (target_bright <= 0.05f) {
+      if (!g_display_is_asleep) {
+        SetBacklightFloat(0.0f);
+        applied_bright = 0.0f;
+        tft.writecommand(0x28);  // ST7789 DISPOFF
+        tft.writecommand(0x10);  // ST7789 SLPIN
+        g_display_is_asleep = true;
+      }
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
+    if (g_display_is_asleep) {
+      tft.writecommand(0x11);  // ST7789 SLPOUT
+      vTaskDelay(pdMS_TO_TICKS(120));
+      tft.writecommand(0x29);  // ST7789 DISPON
+      tft.fillScreen(TFT_BG);
+      g_display_is_asleep = false;
+      g_need_full_redraw = true;
+      applied_bright = 1.0f;
+    }
+
+    // Smoothly glide backlight toward target (imperceptible during sunset/wake)
+    if (applied_bright < 0.0f) {
+      applied_bright = target_bright;
+      SetBacklightFloat(applied_bright);
+    } else if (fabsf(target_bright - applied_bright) > 0.05f) {
+      applied_bright += (target_bright - applied_bright) * 0.12f;
+      if (fabsf(target_bright - applied_bright) < 0.15f) applied_bright = target_bright;
+      SetBacklightFloat(applied_bright);
+    }
+
+    if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+      if (g_apply_display_config) {
+        g_apply_display_config = false;
+        const Config& cfg = global_settings.GetConfig();
+        tft.setRotation(cfg.GetRotation());
+        delete p_screen;
+        p_screen = new Screen(cfg.GetLinesCountAsInt(), global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont());
+        tft.fillScreen(TFT_BG);
+        g_need_full_redraw = true;
+      }
+      pTraficManager->updateScreen();
+      xSemaphoreGive(dataMutex);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+  }
+}
+
+static bool ProbeCST816S() {
+  pinMode(PIN_TOUCH_RST, OUTPUT);
+  digitalWrite(PIN_TOUCH_RST, LOW);
+  delay(10);
+  digitalWrite(PIN_TOUCH_RST, HIGH);
+  delay(50);
+
+  Wire.begin(PIN_TOUCH_SDA, PIN_TOUCH_SCL);
+  Wire.setClock(400000);
+  Wire.beginTransmission(CST816S_ADDR);
+  uint8_t err = Wire.endTransmission();
+  if (err == 0) {
+    Serial.println("CST816S touchscreen detected!");
+    return true;
+  }
+  Wire.end();
+  Serial.println("CST816S touchscreen not present (non-touch board).");
+  return false;
+}
+
+static bool ReadCST816STouched() {
+  Wire.beginTransmission(CST816S_ADDR);
+  Wire.write(0x02);  // FingerNum register
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)CST816S_ADDR, (uint8_t)1) != 1) return false;
+  uint8_t fingers = Wire.read();
+  return fingers > 0 && fingers <= 2;
+}
+
+void TouchTask(void* pvParameters) {
+  pinMode(PIN_KEY_BTN, INPUT_PULLUP);
+  bool prev_key_pressed = false;
+  unsigned long last_key_ms = 0;
+
+  bool has_cst = ProbeCST816S();
+  bool prev_cst_touched = false;
+  unsigned long last_cst_ms = 0;
+
+  const Config& init_cfg = global_settings.GetConfig();
+  int active_cycles = init_cfg.GetTouchCycles();
+  touchSetCycles(active_cycles, 0x1000);
+
+  if (xSemaphoreTake(touchMutex, portMAX_DELAY) == pdTRUE) {
+    g_touch.has_cst816s = has_cst;
+    g_touch.active_mode = init_cfg.GetTouchMode();
+    g_touch.active_threshold = init_cfg.GetTouchThreshold();
+    g_touch.active_cycles = active_cycles;
+    xSemaphoreGive(touchMutex);
+  }
+
+  // Rolling 3-sample smoother and baseline per pin
+  uint32_t hist[kTouchPinCount][3] = { { 0 } };
+  int hist_idx = 0;
+  float baseline[kTouchPinCount] = { 0 };
+  int32_t peak[kTouchPinCount] = { 0 };
+  int32_t combined_peak = 0;
+
+  auto calibrateBaselines = [&]() {
+    for (int i = 0; i < kTouchPinCount; ++i) {
+      uint64_t sum = 0;
+      for (int s = 0; s < 8; ++s) {
+        sum += touchRead(kTouchPins[i]);
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+      uint32_t avg = (uint32_t)(sum / 8);
+      baseline[i] = (float)avg;
+      hist[i][0] = hist[i][1] = hist[i][2] = avg;
+      peak[i] = 0;
+    }
+    combined_peak = 0;
+  };
+
+  calibrateBaselines();
+
+  int consec_above = 0;
+  bool latched = false;
+  unsigned long last_cap_trigger_ms = 0;
+
+  while (true) {
+    unsigned long now = millis();
+
+    // 1. Onboard KEY button (GPIO 14) short press toggles display
+    bool key_pressed = (digitalRead(PIN_KEY_BTN) == LOW);
+    if (key_pressed && !prev_key_pressed && (now - last_key_ms > 350)) {
+      last_key_ms = now;
+      ToggleDisplayFromInput();
+    }
+    prev_key_pressed = key_pressed;
+
+    // 2. CST816S touchscreen tap (if Touch SKU)
+    if (has_cst) {
+      bool touched = ReadCST816STouched();
+      if (touched && !prev_cst_touched && (now - last_cst_ms > 500)) {
+        last_cst_ms = now;
+        if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+          g_touch.cst_trigger_count++;
+          xSemaphoreGive(touchMutex);
+        }
+        ToggleDisplayFromInput();
+      }
+      prev_cst_touched = touched;
+    }
+
+    // 3. Check live config changes from Touch Lab
+    String mode;
+    int threshold = 1200;
+    bool need_recal = false;
+    bool need_cycles = false;
+    int new_cycles = active_cycles;
+    if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      mode = g_touch.active_mode;
+      threshold = g_touch.active_threshold;
+      need_recal = g_touch.recalibrate_requested;
+      g_touch.recalibrate_requested = false;
+      need_cycles = g_touch.cycles_dirty;
+      new_cycles = g_touch.active_cycles;
+      g_touch.cycles_dirty = false;
+      xSemaphoreGive(touchMutex);
+    }
+
+    if (need_cycles) {
+      active_cycles = new_cycles;
+      touchSetCycles(active_cycles, 0x1000);
+      need_recal = true;
+    }
+    if (need_recal) {
+      calibrateBaselines();
+      consec_above = 0;
+      latched = false;
+    }
+
+    // 4. Sample all 7 free ESP32-S3 touch pins (on S3, values INCREASE on touch)
+    uint32_t cur_raw[kTouchPinCount];
+    int32_t cur_delta[kTouchPinCount];
+    int32_t combined_delta = 0;
+
+    for (int i = 0; i < kTouchPinCount; ++i) {
+      uint32_t r = touchRead(kTouchPins[i]);
+      cur_raw[i] = r;
+      hist[i][hist_idx] = r;
+      uint32_t smooth = (hist[i][0] + hist[i][1] + hist[i][2]) / 3;
+      int32_t d = (int32_t)smooth - (int32_t)baseline[i];
+      cur_delta[i] = d;
+      if (d > peak[i]) peak[i] = d;
+      if (d > 0) combined_delta += d;
+
+      // Adaptive baseline: tracks slow environmental drift, freezes when finger near
+      if (d < 0) {
+        baseline[i] = baseline[i] * 0.94f + (float)smooth * 0.06f;
+      } else if (d < max(120, threshold / 3)) {
+        baseline[i] = baseline[i] * 0.992f + (float)smooth * 0.008f;
+      }
+    }
+    hist_idx = (hist_idx + 1) % 3;
+    if (combined_delta > combined_peak) combined_peak = combined_delta;
+
+    // 5. Evaluate capacitive trigger with 2-sample confirm + hysteresis + cooldown
+    bool triggered = false;
+    if (mode != "off") {
+      int32_t metric = 0;
+      if (mode == "combined") {
+        metric = combined_delta;
+      } else {
+        int target_pin = mode.toInt();
+        for (int i = 0; i < kTouchPinCount; ++i) {
+          if (kTouchPins[i] == target_pin) {
+            metric = cur_delta[i];
+            break;
+          }
+        }
+      }
+
+      if (!latched) {
+        if (metric >= threshold) {
+          consec_above++;
+          if (consec_above >= 2 && (now - last_cap_trigger_ms > 800)) {
+            latched = true;
+            last_cap_trigger_ms = now;
+            triggered = true;
+            consec_above = 0;
+          }
+        } else {
+          consec_above = 0;
+        }
+      } else if (metric < (threshold * 6) / 10) {
+        latched = false;
+      }
+    }
+
+    if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+      for (int i = 0; i < kTouchPinCount; ++i) {
+        g_touch.raw[i] = cur_raw[i];
+        g_touch.baseline[i] = baseline[i];
+        g_touch.delta[i] = cur_delta[i];
+        g_touch.peak[i] = peak[i];
+      }
+      g_touch.combined_delta = combined_delta;
+      g_touch.combined_peak = combined_peak;
+      if (triggered) g_touch.trigger_count++;
+      xSemaphoreGive(touchMutex);
+    }
+
+    if (triggered) {
+      Serial.printf("Capacitive touch triggered! mode=%s\n", mode.c_str());
+      ToggleDisplayFromInput();
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+void PrintSystemInfo() {
+  Serial.print("FreeHeap: ");
+  Serial.println(ESP.getFreeHeap());
+}
+
+void ResetActionsTask(void* pvParameters) {
+  const int buttonPin = global_settings.pin_reset_button;
+  pinMode(buttonPin, INPUT);
+  int consecutiveLowReads = 0;
+  const int hard_threshold = global_settings.sec_press_hard_resset_button;
+  const int soft_threshold = global_settings.sec_press_soft_resset_button;
+
+  while (true) {
+    // Clear the 5-power-cycle counter after 8s of healthy operation
+    if (!g_boot_counter_cleared && millis() > 8000) {
+      Preferences prefs;
+      if (prefs.begin("wl_boot", false)) {
+        prefs.putUChar("cnt", 0);
+        prefs.end();
+      }
+      g_boot_counter_cleared = true;
+    }
+
+    if (digitalRead(buttonPin) == LOW) {
+      consecutiveLowReads++;
+    } else {
+      if (consecutiveLowReads > soft_threshold && consecutiveLowReads <= hard_threshold) {
+        Serial.println("SOFT RESETTING");
+        ClearWifiCredentials();
+        ESP.restart();
+      }
+      consecutiveLowReads = 0;
     }
 
     if (consecutiveLowReads > hard_threshold) {
-      // Reset WiFi settings and restart the ESP
-
       Serial.println("HARD RESETTING");
       global_settings.DeleteFile();
-      WiFiManager wifiManager;
-      wifiManager.resetSettings();
-
-      ESP.restart();
-    }
-    unsigned long currentMillis = millis();
-    if (currentMillis >= global_settings.ms_reboot_interval) {
+      ClearWifiCredentials();
       ESP.restart();
     }
 
-    int delay_ms = global_settings.ms_task_delay_resset_button;
-    vTaskDelay(pdMS_TO_TICKS(delay_ms));  // Delay for 1 second
-    PrintSystemInfo();
+    vTaskDelay(pdMS_TO_TICKS(global_settings.ms_task_delay_resset_button));
   }
 }
 
 
-/**
- * @brief Setup function for initializing the application.
- */
+//////////////////////////// Setup & Loop ////////////////////////////
+
+static bool CheckPowerCycleReset() {
+  esp_reset_reason_t reason = esp_reset_reason();
+  bool is_power_cycle = (reason == ESP_RST_POWERON || reason == ESP_RST_EXT);
+  if (!is_power_cycle) return false;
+
+  // Brief debounce so a magnetic USB cable snapping on doesn't double-count
+  delay(400);
+
+  Preferences prefs;
+  if (!prefs.begin("wl_boot", false)) return false;
+  uint8_t cnt = prefs.getUChar("cnt", 0) + 1;
+  if (cnt >= 5) {
+    prefs.putUChar("cnt", 0);
+    prefs.end();
+    Serial.println("5x power-cycle detected -> forcing Wi-Fi setup portal!");
+    return true;
+  }
+  prefs.putUChar("cnt", cnt);
+  prefs.end();
+  Serial.printf("Power-cycle boot counter: %u/5\n", cnt);
+  return false;
+}
+
 void setup() {
-  // Initialize Serial communication
+  // Enable board peripheral/LCD power rail (required on 5V pin / battery power)
+  pinMode(PIN_POWER_ON, OUTPUT);
+  digitalWrite(PIN_POWER_ON, HIGH);
+
   Serial.begin(115200);
   Serial.println("APP START");
 
-  // Initialize TFT display
-  tft.begin();
-  tft.setRotation(1);
-  tft.fillScreen(TFT_BG);
-
-  // Initialize SPIFFS (SPI Flash File System)
+  // Initialize SPIFFS first so rotation, brightness & color are known before first draw
   if (!SPIFFS.begin(true)) {
     Serial.println("An error occurred while mounting SPIFFS");
     delay(global_settings.ms_error_resset_delay);
-    ESP.restart();  // Restart the ESP32
+    ESP.restart();
   }
 
-  // Create a task for reading the reset button state
-  xTaskCreate(ResetActionsTask, "ResetActionsTask", 2048 * 4, NULL, 1, NULL);
+  const Config& cfg = global_settings.GetConfig();
+  g_text_color = HexToColor565(cfg.GetTextColorAsString());
+  g_live_brightness = static_cast<uint8_t>(cfg.GetBrightness());
 
-  // Run WiFiManagerTask to manage WiFi connection
-  WiFiManagerTask();
+  // Initialize TFT & PWM backlight
+  tft.begin();
+  tft.setRotation(cfg.GetRotation());
+  ledcSetup(BL_LEDC_CHANNEL, BL_LEDC_FREQ, BL_LEDC_RES);
+  ledcAttachPin(PIN_TFT_BL, BL_LEDC_CHANNEL);
+  SetBacklightPercent(g_live_brightness);
+  tft.fillScreen(TFT_BG);
 
-  pTraficManager = new TraficManager;
-  p_screen = new Screen(global_settings.GetConfig().GetLinesCountAsInt(),
-                        global_settings.cnt_screen_lines_per_rows);
+  // Check if user power-cycled 5 times quickly (buttonless Wi-Fi reset)
+  bool force_wifi_portal = CheckPowerCycleReset();
+  if (force_wifi_portal) {
+    ClearWifiCredentials();
+  }
 
-  // Check if WiFi is successfully connected
+  // Monitor reset button & clear boot counter after 12s
+  xTaskCreate(ResetActionsTask, "ResetActionsTask", 4096, NULL, 1, NULL);
+
+  // Connect to Wi-Fi or run captive portal
+  WiFiManagerTask(force_wifi_portal);
+
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Failed to connect to WiFi!");
     delay(global_settings.ms_error_resset_delay);
-    ESP.restart();  // Restart the ESP32
+    ESP.restart();
   }
 
-  // Create a mutex for synchronization
-  dataMutex = xSemaphoreCreateMutex();
+  // Sync Vienna local time via NTP (automatic CET/CEST)
+  configTzTime(VIENNA_TZ, "pool.ntp.org", "time.nist.gov");
 
-  // Create tasks for data updating and screen updating
-  xTaskCreate(UpdateDataTask, "UpdateDataTask", 2048 * 64, NULL, 2, NULL);
-  xTaskCreate(ScreenUpdateTask, "ScreenUpdateTask", 2048 * 16, NULL, 1, NULL);
+  // Create synchronization primitives
+  dataMutex = xSemaphoreCreateMutex();
+  touchMutex = xSemaphoreCreateMutex();
+
+  // Start always-on LAN settings server + Touch Lab + Web OTA
+  StartSettingsServer();
+  xTaskCreate(WebServerTask, "WebServerTask", 8192, NULL, 1, NULL);
+
+  // Start capacitive touch + CST816S + KEY button task
+  xTaskCreate(TouchTask, "TouchTask", 4096, NULL, 1, NULL);
+
+  // Show <hostname>.local & IP for 8s on power-on boot (or indefinitely if unconfigured)
+  esp_reset_reason_t reason = esp_reset_reason();
+  bool show_info = (reason != ESP_RST_SW) || global_settings.GetConfig().GetLinesRblAsString().isEmpty();
+  ShowStartupInfoScreen(show_info);
+
+  pTraficManager = new TraficManager();
+  p_screen = new Screen(global_settings.GetConfig().GetLinesCountAsInt(),
+                        global_settings.cnt_screen_lines_per_rows,
+                        global_settings.GetConfig().UseSmoothFont());
+
+  // Start data fetching and display rendering tasks
+  xTaskCreate(UpdateDataTask, "UpdateDataTask", 16384, NULL, 2, NULL);
+  xTaskCreate(ScreenUpdateTask, "ScreenUpdateTask", 16384, NULL, 1, NULL);
 }
 
-
-/**
- * @brief Main loop function (not actively used in this application).
- */
 void loop() {
-  // This loop is intentionally left empty since the application is task-based.
+  // Application runs entirely in FreeRTOS tasks.
+  vTaskDelay(pdMS_TO_TICKS(1000));
 }

@@ -1,0 +1,9 @@
+board_manager:
+  additional_urls:
+    - https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
+network:
+  connection_timeout: 600s
+directories:
+  data: .arduino-cli/data
+  downloads: .arduino-cli/downloads
+  user: .arduino-cli/user

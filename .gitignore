@@ -1,0 +1,7 @@
+.arduino-cli/
+build/
+__pycache__/
+*.pyc
+*.bin
+*.elf
+*.map
