@@ -575,7 +575,8 @@ struct ScrollIndex {
       else if ((c & 0xF8) == 0xF0) clen = 4;
       if (pos + clen > len) clen = len - pos;
       String ch = s.substring(pos, pos + clen);
-      int adv = (ch == " ") ? space_w : max(1, (int)sp.textWidth(ch + " ") - space_w);
+      // Surround with spaces so TFT_eSPI returns exact gxAdvance (bypassing str_width==0 gdX tweak)
+      int adv = (ch == " ") ? space_w : max(1, (int)sp.textWidth(" " + ch + " ") - 2 * space_w);
       cx += adv;
       pos += clen;
     }
@@ -584,18 +585,19 @@ struct ScrollIndex {
     total_w = cx;
   }
 
-  void drawClipped(TFT_eSprite& sp, int scroll_x, int y, int clip_left, int clip_right) const {
+  void drawClipped(TFT_eSprite& sp, int scroll_x, int y, int clip_left, int clip_right, int gutter) const {
     int n = (int)byte_off.size() - 1;
     if (n <= 0) return;
     int i0 = 0;
     while (i0 < n && (scroll_x + x_off[i0 + 1]) <= clip_left) i0++;
     if (i0 >= n) return;
-    if (i0 > 0) i0--;  // 1-char left guard so bearing never clips
     int i1 = i0;
     while (i1 < n && (scroll_x + x_off[i1]) < clip_right) i1++;
     if (i1 <= i0) return;
     String vis = text.substring(byte_off[i0], byte_off[i1]);
-    sp.drawString(vis, scroll_x + x_off[i0], y);
+    // Offset by gutter (> max glyph width) so cursor_x NEVER crosses 0 inside TFT_eSprite::drawGlyph
+    // (which otherwise triggers `if (cursor_x == 0) cursor_x -= gdX` and causes 1-2px jiggle!)
+    sp.drawString(vis, scroll_x + x_off[i0] + gutter, y);
   }
 };
 
@@ -1025,6 +1027,7 @@ private:
       }
 
       // Top strip: destination (only redraw when scrolling or text/width changed)
+      const int gutter = kScrollGutter;
       int top_h = max(1, y_tick);
       String dest_str = visible_lines.empty() ? "" : visible_lines[0];
       dest_scroll_idx[idx_row].ensure(sp_mid, dest_str);
@@ -1033,11 +1036,12 @@ private:
       String dest_key = String(px_width) + "|" + String(top_h) + "|" + dest_str;
       if (dest_scrolls || last_dest_drawn[idx_row] != dest_key) {
         last_dest_drawn[idx_row] = dest_scrolls ? "" : dest_key;
-        if (sp_mid_w != px_width || sp_mid_h != top_h) {
+        int need_w = px_width + gutter;
+        if (sp_mid_w != need_w || sp_mid_h != top_h) {
           sp_mid.deleteSprite();
-          sp_mid.createSprite(px_width, top_h);
+          sp_mid.createSprite(need_w, top_h);
           sp_mid.setTextWrap(false, false);
-          sp_mid_w = px_width;
+          sp_mid_w = need_w;
           sp_mid_h = top_h;
         }
         sp_mid.fillSprite(TFT_BG);
@@ -1046,22 +1050,23 @@ private:
           if (dest_scrolls) {
             if (vec_scroll_cord[0] < (dest_w * -1)) vec_scroll_cord[0] = px_width;
             vec_scroll_cord[0] -= global_settings.px_scrool_per_frame;
-            dest_scroll_idx[idx_row].drawClipped(sp_mid, vec_scroll_cord[0], y_dest, 0, px_width);
+            dest_scroll_idx[idx_row].drawClipped(sp_mid, vec_scroll_cord[0], y_dest, 0, px_width, gutter);
           } else {
             vec_scroll_cord[0] = 0;
-            sp_mid.drawString(dest_str, 0, y_dest);
+            sp_mid.drawString(dest_str, gutter, y_dest);
           }
         }
-        sp_mid.pushSprite(x_cord, row_y);
+        sp_mid.pushSprite(x_cord, row_y, gutter, 0, px_width, top_h);
       }
 
-      // Bottom strip: disruption ticker with pinned (i) icon + clipped fast rendering
+      // Bottom strip: disruption ticker with pinned (i) icon + gutter-protected smooth scrolling
       int tick_h = max(1, slot_h - y_tick);
-      if (sp_tick_w != px_width || sp_tick_h != tick_h) {
+      int need_tw = px_width + gutter;
+      if (sp_tick_w != need_tw || sp_tick_h != tick_h) {
         sp_tick.deleteSprite();
-        sp_tick.createSprite(px_width, tick_h);
+        sp_tick.createSprite(need_tw, tick_h);
         sp_tick.setTextWrap(false, false);
-        sp_tick_w = px_width;
+        sp_tick_w = need_tw;
         sp_tick_h = tick_h;
       }
       tick_scroll_idx[idx_row].ensure(sp_tick, ticker_txt);
@@ -1076,24 +1081,26 @@ private:
       }
       sp_tick.fillSprite(TFT_BG);
       sp_tick.setTextColor(TFT_TEXT, TFT_BG);
-      tick_scroll_idx[idx_row].drawClipped(sp_tick, vec_ticker_x[idx_row], 0, icon_area, px_width);
-      // Mask left edge and draw crisp stationary (i) info icon
-      sp_tick.fillRect(0, 0, icon_area, tick_h, TFT_BG);
+      tick_scroll_idx[idx_row].drawClipped(sp_tick, vec_ticker_x[idx_row], 0, icon_area, px_width, gutter);
+      // Mask left edge and draw crisp stationary (i) info icon inside visible region
+      sp_tick.fillRect(gutter, 0, icon_area, tick_h, TFT_BG);
       int iy = max(0, min(tick_h - 14, 3));
-      sp_tick.fillRoundRect(0, iy, 14, 14, 7, TFT_TEXT);
-      sp_tick.fillRect(6, iy + 2, 2, 2, TFT_BG);
-      sp_tick.fillRect(6, iy + 6, 2, 5, TFT_BG);
-      sp_tick.pushSprite(x_cord, row_y + y_tick);
+      sp_tick.fillRoundRect(gutter, iy, 14, 14, 7, TFT_TEXT);
+      sp_tick.fillRect(gutter + 6, iy + 2, 2, 2, TFT_BG);
+      sp_tick.fillRect(gutter + 6, iy + 6, 2, 5, TFT_BG);
+      sp_tick.pushSprite(x_cord, row_y + y_tick, gutter, 0, px_width, tick_h);
       return;
     }
 
     last_dest_drawn[idx_row] = "";
+    const int gutter = kScrollGutter;
+    int need_w = px_width + gutter;
     // Resize reusable middle sprite only when dimensions change (zero per-frame malloc!)
-    if (sp_mid_w != px_width || sp_mid_h != slot_h) {
+    if (sp_mid_w != need_w || sp_mid_h != slot_h) {
       sp_mid.deleteSprite();
-      sp_mid.createSprite(px_width, slot_h);
+      sp_mid.createSprite(need_w, slot_h);
       sp_mid.setTextWrap(false, false);
-      sp_mid_w = px_width;
+      sp_mid_w = need_w;
       sp_mid_h = slot_h;
     }
 
@@ -1124,13 +1131,13 @@ private:
       }
 
       if (i == 0 && px_full_string > px_width) {
-        dest_scroll_idx[idx_row].drawClipped(sp_mid, vec_scroll_cord[0], dy, 0, px_width);
+        dest_scroll_idx[idx_row].drawClipped(sp_mid, vec_scroll_cord[0], dy, 0, px_width, gutter);
       } else {
-        sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+        sp_mid.drawString(visible_lines[i], vec_scroll_cord[i] + gutter, dy);
       }
     }
 
-    sp_mid.pushSprite(x_cord, row_y);
+    sp_mid.pushSprite(x_cord, row_y, gutter, 0, px_width, slot_h);
   }
 
   void drawLines() const {
@@ -1198,6 +1205,7 @@ private:
 
   void SetMinTextSprite_px(int px_min) { px_min_text_sprite = min(px_min_text_sprite, px_min); }
 
+  static constexpr int kScrollGutter = 32;
   TFT_eSprite sp_mid;
   int sp_mid_w;
   int sp_mid_h;
