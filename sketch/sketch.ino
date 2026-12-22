@@ -1820,40 +1820,44 @@ String HtmlEscape(const String& in) {
 
 static const char* kCommonCss =
   "<style>"
-  ":root{--bg:#f6f6f4;--surface:#fff;--line:#e6e6e3;--ink:#18181b;--muted:#71717a;--red:#c8102e;--soft:#f1f1ef;}"
+  ":root{color-scheme:dark;--bg:#111317;--surface:#191c22;--line:#282c35;--ink:#f2efe8;--muted:#8e94a0;--red:#d92638;--amber:#ffb414;--soft:#22262e;}"
   "*{box-sizing:border-box;}"
   "body{font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',system-ui,sans-serif;"
-  "background:var(--bg);color:var(--ink);max-width:460px;margin:0 auto;padding:24px 16px 48px;line-height:1.45;-webkit-font-smoothing:antialiased;}"
-  "header{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px;}"
+  "background:var(--bg);color:var(--ink);max-width:460px;margin:0 auto;padding:20px 16px 48px;line-height:1.45;-webkit-font-smoothing:antialiased;}"
+  "header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}"
   "h1{font-size:1.15rem;font-weight:600;letter-spacing:-.01em;margin:0;}"
   ".sub{font-size:.8rem;color:var(--muted);margin-top:2px;}"
-  ".sec{background:var(--surface);border:1px solid var(--line);border-radius:10px;margin-bottom:12px;overflow:hidden;}"
+  ".tram-scene{margin:0 0 14px;border-radius:10px;background:linear-gradient(180deg,#161920 0%,#13161b 100%);border:1px solid var(--line);padding:8px 12px 6px;overflow:hidden;}"
+  ".tram-scene svg{display:block;width:100%;height:auto;}"
+  ".sec{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:12px;overflow:hidden;}"
   ".pad{padding:14px 16px;}"
-  ".sec-h{font-size:.75rem;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 10px;}"
+  ".sec-h{font-size:.74rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px;}"
   ".row{display:flex;gap:10px;align-items:center;}.row>*{flex:1;}"
   ".split{display:flex;align-items:center;justify-content:space-between;gap:12px;}"
+  ".div-line{border-top:1px solid var(--line);margin:13px 0 12px;}"
   "label{display:block;font-size:.82rem;color:var(--muted);margin:10px 0 4px;}"
   "label:first-child{margin-top:0;}"
-  "input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);font-size:.92rem;font-family:inherit;}"
-  "input:focus,select:focus{outline:none;border-color:#a1a1aa;}"
+  "input,select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--soft);color:var(--ink);font-size:.92rem;font-family:inherit;}"
+  "input:focus,select:focus{outline:none;border-color:var(--amber);}"
+  "input:disabled{opacity:.55;}"
   "input[type=color]{height:38px;padding:3px;cursor:pointer;}"
-  "input[type=range]{padding:0;border:none;accent-color:var(--ink);cursor:pointer;}"
+  "input[type=range]{padding:0;border:none;background:transparent;accent-color:var(--amber);cursor:pointer;}"
   "button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;font-family:inherit;font-size:.9rem;font-weight:500;"
   "padding:10px 14px;border-radius:8px;border:1px solid transparent;cursor:pointer;text-decoration:none;width:100%;}"
-  ".btn-pri{background:var(--ink);color:#fff;}.btn-pri:hover{background:#27272a;}"
-  ".btn-sec{background:var(--soft);color:var(--ink);border-color:var(--line);}.btn-sec:hover{background:#e9e9e6;}"
-  ".btn-ghost{background:transparent;color:var(--muted);border-color:var(--line);font-size:.84rem;padding:8px 12px;}"
-  ".btn-danger{background:transparent;color:var(--red);border-color:#f3d2d7;}.btn-danger:hover{background:#fdf2f4;}"
+  ".btn-pri{background:var(--amber);color:#14120c;font-weight:600;}.btn-pri:hover{background:#ffc33c;}"
+  ".btn-sec{background:var(--soft);color:var(--ink);border-color:var(--line);}.btn-sec:hover{background:#2b303a;}"
+  ".btn-ghost{background:transparent;color:var(--muted);border-color:var(--line);font-size:.84rem;padding:8px 12px;}.btn-ghost:hover{color:var(--ink);border-color:#3a404d;}"
+  ".btn-danger{background:transparent;color:#f87171;border-color:#4c2128;}.btn-danger:hover{background:#2b1519;}"
   ".sw{position:relative;display:inline-block;width:44px;height:26px;flex:none;cursor:pointer;}"
   ".sw input{opacity:0;width:0;height:0;}"
-  ".sw span{position:absolute;inset:0;background:#d4d4d8;border-radius:99px;transition:.18s;}"
-  ".sw span:before{content:'';position:absolute;height:20px;width:20px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.18s;box-shadow:0 1px 2px rgba(0,0,0,.18);}"
-  ".sw input:checked+span{background:var(--ink);}.sw input:checked+span:before{transform:translateX(18px);}"
+  ".sw span{position:absolute;inset:0;background:#313641;border-radius:99px;transition:.18s;}"
+  ".sw span:before{content:'';position:absolute;height:20px;width:20px;left:3px;bottom:3px;background:#e8e5de;border-radius:50%;transition:.18s;box-shadow:0 1px 3px rgba(0,0,0,.35);}"
+  ".sw input:checked+span{background:var(--amber);}.sw input:checked+span:before{transform:translateX(18px);background:#14120c;}"
   ".stop-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--line);}"
   ".stop-item:last-child{border-bottom:none;padding-bottom:0;}"
   ".stop-name{font-size:.92rem;font-weight:500;}"
   ".stop-meta{font-size:.8rem;color:var(--muted);margin-top:2px;display:flex;flex-wrap:wrap;align-items:center;gap:6px;}"
-  ".badge{display:inline-block;font-size:.72rem;font-weight:600;padding:1px 6px;border-radius:4px;background:var(--red);color:#fff;}"
+  ".badge{display:inline-block;font-size:.72rem;font-weight:700;padding:1px 6px;border-radius:4px;background:var(--red);color:#fff;}"
   ".pw-wrap{position:relative;display:flex;align-items:center;}"
   ".pw-wrap input{padding-right:42px;}"
   ".pw-eye{position:absolute;right:4px;width:34px;height:32px;padding:0;border:none;background:transparent;color:var(--muted);border-radius:6px;display:inline-flex;align-items:center;justify-content:center;}"
@@ -1863,12 +1867,9 @@ static const char* kCommonCss =
   ".stop-acts{display:flex;align-items:center;gap:2px;flex:none;}"
   ".stop-num{font-size:.75rem;color:var(--muted);width:16px;text-align:center;flex:none;font-variant-numeric:tabular-nums;}"
   ".min-pill{display:inline-flex;align-items:center;gap:3px;font-size:.75rem;color:var(--muted);margin-left:auto;padding-left:6px;}"
-  ".min-pill input{width:38px;padding:2px 4px;font-size:.78rem;text-align:center;border-radius:5px;border:1px solid var(--line);background:var(--soft);color:var(--ink);}"
-  ".min-pill input:focus{background:var(--surface);}"
-  ".seg{display:inline-flex;background:var(--soft);border:1px solid var(--line);border-radius:7px;padding:2px;gap:2px;}"
-  ".seg button{width:28px;height:24px;padding:0;font-size:.8rem;font-weight:500;border-radius:5px;border:none;background:transparent;color:var(--muted);}"
-  ".seg button.on{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08);}"
-  ".res-box{margin-top:6px;border:1px solid var(--line);border-radius:8px;max-height:240px;overflow-y:auto;background:var(--surface);display:none;}"
+  ".min-pill input{width:38px;padding:2px 4px;font-size:.78rem;text-align:center;border-radius:5px;border:1px solid var(--line);background:var(--bg);color:var(--ink);}"
+  ".min-pill input:focus{border-color:var(--amber);}"
+  ".res-box{margin-top:6px;border:1px solid var(--line);border-radius:8px;max-height:240px;overflow-y:auto;background:var(--bg);display:none;}"
   ".res-item{padding:9px 11px;border-bottom:1px solid var(--line);cursor:pointer;}"
   ".res-item:last-child{border-bottom:none;}.res-item:hover{background:var(--soft);}"
   "details.sec summary{list-style:none;padding:13px 16px;font-size:.92rem;font-weight:500;cursor:pointer;display:flex;align-items:center;justify-content:space-between;user-select:none;}"
@@ -1876,14 +1877,45 @@ static const char* kCommonCss =
   "details.sec summary:after{content:'+';color:var(--muted);font-size:1.1rem;font-weight:400;}"
   "details.sec[open] summary:after{content:'\\2212';}"
   "details.sec[open] summary{border-bottom:1px solid var(--line);}"
-  ".net-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;margin-top:6px;border:1px solid var(--line);border-radius:7px;cursor:pointer;font-size:.88rem;}"
-  ".net-item:hover{background:var(--soft);}"
+  ".net-item{display:flex;justify-content:space-between;align-items:center;padding:8px 10px;margin-top:6px;border:1px solid var(--line);border-radius:7px;cursor:pointer;font-size:.88rem;background:var(--bg);}"
+  ".net-item:hover{background:var(--soft);border-color:#3a404d;}"
   ".links{display:flex;gap:8px;margin-top:10px;}"
-  ".bar-bg{height:6px;background:var(--soft);border-radius:3px;overflow:hidden;margin-top:5px;}"
-  ".bar-fg{height:100%;background:var(--ink);transition:width .12s;}"
+  ".bar-bg{height:6px;background:var(--bg);border-radius:3px;overflow:hidden;margin-top:5px;}"
+  ".bar-fg{height:100%;background:var(--amber);transition:width .12s;}"
+  ".val-tag{font-size:.8rem;color:var(--amber);font-weight:500;font-variant-numeric:tabular-nums;}"
   ".muted{font-size:.8rem;color:var(--muted);}"
   "a.back{font-size:.85rem;color:var(--muted);text-decoration:none;}a.back:hover{color:var(--ink);}"
   "</style>";
+
+static const char* kTramBanner =
+  "<div class='tram-scene' aria-hidden='true'>"
+  "<svg viewBox='0 0 420 56' fill='none' xmlns='http://www.w3.org/2000/svg'>"
+  "<line x1='0' y1='6' x2='420' y2='6' stroke='#2b303b' stroke-width='1.2'/>"
+  "<path d='M120 6 L132 14 L144 6 M132 14 L132 18' stroke='#666c7a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/>"
+  "<path d='M28 24 C28 19.5 31.5 17 36 17 H212 C218 17 224 21 226 27 L229 37 C229.6 39.2 228 41 225.8 41 H31 C29.3 41 28 39.7 28 38 Z' fill='#d92638'/>"
+  "<rect x='28' y='34' width='200' height='3.5' fill='#ece9e2' opacity='.92'/>"
+  "<rect x='36' y='21' width='22' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='63' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='94' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='125' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='156' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<path d='M187 21 H212 C216 21 219 23.5 220.5 27.5 L221.5 31 H187 Z' fill='#14171d'/>"
+  "<rect x='201' y='22.5' width='14' height='3.2' rx='1' fill='#ffb414'/>"
+  "<circle cx='226' cy='36.5' r='2.1' fill='#ffb414'/>"
+  "<path d='M229 35 L254 31 V42 L229 38 Z' fill='#ffb414' opacity='.13'/>"
+  "<circle cx='54' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<circle cx='80' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<circle cx='178' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<circle cx='204' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<line x1='352' y1='17' x2='352' y2='47' stroke='#484e5c' stroke-width='2.2'/>"
+  "<rect x='338' y='16' width='28' height='13' rx='2.5' fill='#1f232c' stroke='#3a404d' stroke-width='1'/>"
+  "<rect x='342' y='20' width='12' height='2.2' rx='1' fill='#ffb414'/>"
+  "<rect x='342' y='24' width='19' height='2' rx='1' fill='#ffb414' opacity='.55'/>"
+  "<circle cx='376' cy='23' r='6.5' fill='#191c22' stroke='#ffb414' stroke-width='1.8'/>"
+  "<text x='376' y='26.2' text-anchor='middle' font-family='sans-serif' font-size='9' font-weight='700' fill='#ffb414'>H</text>"
+  "<line x1='0' y1='48' x2='420' y2='48' stroke='#303542' stroke-width='1.6'/>"
+  "<line x1='16' y1='51' x2='404' y2='51' stroke='#242832' stroke-width='1.2' stroke-dasharray='6 10'/>"
+  "</svg></div>";
 
 String BuildSettingsPage() {
   const Config& cfg = global_settings.GetConfig();
@@ -1891,14 +1923,14 @@ String BuildSettingsPage() {
   String time_str = GetFormattedTime();
 
   String h;
-  h.reserve(8500);
+  h.reserve(10500);
   h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
        "<title>Wiener Linien</title>";
   h += kCommonCss;
   h += "</head><body>";
 
-  // Clean header with inline display toggle
+  // Clean header with inline display toggle + Vienna tram graphic
   h += "<header><div>"
        "<h1>Wiener Linien</h1>"
        "<div class='sub'><span id='st-host'>" + HtmlEscape(GetHostname()) + ".local</span>"
@@ -1908,15 +1940,7 @@ String BuildSettingsPage() {
        "<label class='sw' title='Display ein/aus'>"
        "<input type='checkbox' id='sw-disp'" + String(disp_on ? " checked" : "") + " onchange='toggleDisp(this.checked)'>"
        "<span></span></label></header>";
-
-  // Slim live brightness bar
-  h += "<div class='sec pad'>"
-       "<div class='split' style='margin-bottom:6px;'>"
-       "<span style='font-size:.86rem;font-weight:500;'>Helligkeit</span>"
-       "<span class='muted' id='br-val'>" + String(g_live_brightness) + "%</span></div>"
-       "<input type='range' min='5' max='100' value='" + String(g_live_brightness)
-       + "' oninput='setBright(this.value)'>"
-       "</div>";
+  h += kTramBanner;
 
   h += "<form method='POST' action='/save' id='cfg-form'>";
 
@@ -1932,36 +1956,57 @@ String BuildSettingsPage() {
        "<input type='hidden' name='rbl' id='rbl-hidden' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
        "</div>";
 
-  // Sunset dimming & Night mode section
+  // Unified Brightness, Sunset & Night Mode card (day -> sunset -> night)
   String sun_times = GetViennaSunTimesText();
+  int night_br = cfg.GetNightBrightness();
   h += "<div class='sec pad'>"
+       "<div class='sec-h'>Helligkeit &amp; Nacht</div>"
+       "<div class='split' style='margin-bottom:4px;'>"
+       "<span style='font-size:.9rem;font-weight:500;'>Tags&uuml;ber</span>"
+       "<span class='val-tag' id='br-val'>" + String(cfg.GetBrightness()) + "%</span></div>"
+       "<input type='range' name='brightness' id='br-day' min='5' max='100' value='" + String(cfg.GetBrightness())
+       + "' oninput='setBright(this.value)'>"
+       "<div class='div-line'></div>"
        "<div class='split'>"
-       "<div><div style='font-size:.92rem;font-weight:500;'>Sonnenuntergang dimmen</div>"
+       "<div><div style='font-size:.9rem;font-weight:500;'>Ab Sonnenuntergang</div>"
        "<div class='muted'>Wien" + (sun_times.length() ? (" &middot; heute " + sun_times) : "") + "</div></div>"
        "<label class='sw'>"
        "<input type='checkbox' name='sunset_dim_enabled' id='sw-sun' value='1'"
        + String(cfg.GetSunsetDimEnabled() ? " checked" : "") + " onchange='toggleSunUI()'>"
        "<span></span></label></div>"
        "<div id='sun-fields' style='margin-top:10px;" + String(cfg.GetSunsetDimEnabled() ? "" : "display:none;") + "'>"
-       "<label>Abend-Helligkeit (%)</label>"
-       "<input type='number' name='sunset_brightness' min='5' max='100' value='" + String(cfg.GetSunsetBrightness()) + "'>"
+       "<div class='split' style='margin-bottom:4px;'>"
+       "<span class='muted'>Abend-Helligkeit</span>"
+       "<span class='val-tag' id='sun-val'>" + String(cfg.GetSunsetBrightness()) + "%</span></div>"
+       "<input type='range' name='sunset_brightness' min='5' max='100' value='" + String(cfg.GetSunsetBrightness())
+       + "' oninput=\"document.getElementById('sun-val').textContent=this.value+'%'\">"
        "</div>"
-       "<div style='border-top:1px solid var(--line);margin:14px 0 12px;'></div>"
+       "<div class='div-line'></div>"
        "<div class='split'>"
-       "<div><div style='font-size:.92rem;font-weight:500;'>Nachtmodus</div>"
-       "<div class='muted'>Display nachts automatisch ausschalten</div></div>"
+       "<div><div style='font-size:.9rem;font-weight:500;'>Nachtmodus</div>"
+       "<div class='muted'>Zeitplan f&uuml;r die Nacht</div></div>"
        "<label class='sw'>"
        "<input type='checkbox' name='night_enabled' id='sw-night' value='1'"
        + String(cfg.GetNightEnabled() ? " checked" : "") + " onchange='toggleNightUI()'>"
        "<span></span></label></div>"
        "<div id='night-fields' style='margin-top:12px;" + String(cfg.GetNightEnabled() ? "" : "display:none;") + "'>"
        "<div class='row'><div>"
-       "<label>Aus ab</label>"
+       "<label>Von</label>"
        "<input type='time' name='night_start' value='" + cfg.GetNightStart() + "'>"
        "</div><div>"
-       "<label>An ab</label>"
+       "<label>Bis</label>"
        "<input type='time' name='night_end' value='" + cfg.GetNightEnd() + "'>"
-       "</div></div></div></div>";
+       "</div></div>"
+       "<div class='split' style='margin:12px 0 4px;'>"
+       "<span class='muted'>Nacht-Helligkeit</span>"
+       "<span class='val-tag' id='night-val'>" + String(night_br == 0 ? "Aus" : (String(night_br) + "%")) + "</span></div>"
+       "<input type='range' name='night_brightness' min='0' max='50' value='" + String(night_br)
+       + "' oninput=\"document.getElementById('night-val').textContent=(this.value==='0'?'Aus':this.value+'%')\">"
+       "<div class='split' style='margin-top:10px;'>"
+       "<span class='muted'>Kurz aufwecken (Min.)</span>"
+       "<input type='number' name='night_wake_min' min='1' max='60' value='" + String(cfg.GetNightWakeMin())
+       + "' style='width:68px;padding:5px 8px;text-align:center;'>"
+       "</div></div></div>";
 
   // Collapsible: Anzeige
   h += "<details class='sec'><summary>Anzeige</summary><div class='pad'>"
@@ -1980,15 +2025,6 @@ String BuildSettingsPage() {
        "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FFB414'\">Bernstein</button>"
        "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FF9500'\">Warm</button>"
        "</div>"
-       "<div class='row'><div>"
-       "<label>Standard-Helligkeit (%)</label>"
-       "<input type='number' name='brightness' id='br-def' min='5' max='100' value='" + String(cfg.GetBrightness()) + "'>"
-       "</div><div>"
-       "<label>Nacht-Helligkeit (0 = aus)</label>"
-       "<input type='number' name='night_brightness' min='0' max='50' value='" + String(cfg.GetNightBrightness()) + "'>"
-       "</div></div>"
-       "<label>Aufwecken im Nachtmodus (Min.)</label>"
-       "<input type='number' name='night_wake_min' min='1' max='60' value='" + String(cfg.GetNightWakeMin()) + "'>"
        "<label>RBL:Linie[:Min] direkt bearbeiten (optional)</label>"
        "<input id='rbl-manual' placeholder='z.B. 2043:71, 2619:18, 4901:U3:5' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
        "<input type='hidden' name='filter' value=''>"
@@ -2194,7 +2230,6 @@ String BuildSettingsPage() {
        "async function toggleDisp(on){await fetch('/api/display?state='+(on?'on':'off'),{method:'POST'});refreshStatus();}"
        "function setBright(v){"
        " document.getElementById('br-val').textContent=v+'%';"
-       " document.getElementById('br-def').value=v;"
        " clearTimeout(brTimer);"
        " brTimer=setTimeout(()=>fetch('/api/brightness?v='+encodeURIComponent(v),{method:'POST'}),80);"
        "}"
@@ -2439,8 +2474,9 @@ static String BuildApSetupPage() {
   h += kCommonCss;
   h += "</head><body>"
        "<header><div><h1>Wiener Linien</h1>"
-       "<div class='sub'>Ersteinrichtung &middot; nur 2,4 GHz WLAN</div></div></header>"
-       "<form method='POST' action='/ap_save'>"
+       "<div class='sub'>Ersteinrichtung &middot; nur 2,4 GHz WLAN</div></div></header>";
+  h += kTramBanner;
+  h += "<form method='POST' action='/ap_save'>"
        "<div class='sec pad'><div class='sec-h'>1. WLAN w&auml;hlen</div>"
        "<button type='button' class='btn-sec' id='btn-scan' onclick='scanWifi()'>Netzwerke suchen</button>"
        "<div id='net-list'></div>"
