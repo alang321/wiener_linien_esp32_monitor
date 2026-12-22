@@ -465,6 +465,7 @@ struct RouteSlot {
 struct ScreenEntity {
   String right_txt;      // Line name (drawn on left, with U-Bahn badge if U1-U6)
   std::vector<String> lines;
+  String ticker_txt;     // Optional scrolling disruption/info line below destination
   String left_txt;       // Primary countdown (drawn big on right)
   String secondary_txt;  // Following countdown (drawn smaller beside primary)
 };
@@ -561,10 +562,14 @@ public:
       px_min_text_sprite(std::numeric_limits<int>::max()) {
     vec_scrolls_coords.resize(this->cnt_rows, std::vector<int>(this->cnt_lines_in_row, 0));
     vec_init_scrolls_coords.resize(this->cnt_rows, std::vector<bool>(this->cnt_lines_in_row, false));
+    vec_ticker_x.resize(this->cnt_rows, 0);
     last_left_drawn.resize(this->cnt_rows, "");
     last_right_drawn.resize(this->cnt_rows, "");
     last_mid_drawn.resize(this->cnt_rows, "");
     sp_mid.setTextWrap(false, false);
+    sp_mid.loadFont(GetTickerFont());
+    ticker_font_h = sp_mid.fontHeight();
+    sp_mid.unloadFont();
     sp_mid.loadFont(GetMiddleFont());
     mid_font_h = sp_mid.fontHeight();
   }
@@ -617,6 +622,10 @@ public:
     return wl_font_16;
   }
 
+  const uint8_t* GetTickerFont() const {
+    return use_smooth ? wl_smooth_16 : wl_font_16;
+  }
+
   const uint8_t* GetSecondaryFont() const {
     if (use_smooth) {
       return (cnt_rows <= 3) ? wl_smooth_22 : wl_smooth_16;
@@ -652,7 +661,7 @@ public:
 
     DrawLeftSlot(monitor.right_txt, idx_row);
     DrawRightSlot(monitor.left_txt, monitor.secondary_txt, idx_row);
-    DrawMiddleText(monitor.lines, idx_row);
+    DrawMiddleText(monitor.lines, monitor.ticker_txt, idx_row);
     drawLines();
   }
 
@@ -683,6 +692,7 @@ public:
         vec_scrolls_coords[i][j] = 0;
         vec_init_scrolls_coords[i][j] = false;
       }
+      if (i < vec_ticker_x.size()) vec_ticker_x[i] = 0;
       last_mid_drawn[i] = "";
     }
   }
@@ -694,6 +704,7 @@ public:
           vec_scrolls_coords[i][j] = 0;
           vec_init_scrolls_coords[i][j] = false;
         }
+        if (i < vec_ticker_x.size()) vec_ticker_x[i] = 0;
         last_mid_drawn[i] = "";
       }
     }
@@ -863,7 +874,7 @@ private:
     sprite.deleteSprite();
   }
 
-  void DrawMiddleText(const std::vector<String>& vec_text_lines, int idx_row) {
+  void DrawMiddleText(const std::vector<String>& vec_text_lines, const String& ticker_txt, int idx_row) {
     auto& vec_scroll_cord = vec_scrolls_coords[idx_row];
     auto& is_init_cords = vec_init_scrolls_coords[idx_row];
     int px_width_countdown = GetMaxCountdownTextWidth_px();
@@ -875,7 +886,8 @@ private:
     SetMinTextSprite_px(px_width);
 
     std::vector<String> visible_lines;
-    for (int i = 0; i < min(cnt_lines_in_row, (int)vec_text_lines.size()); ++i) {
+    int max_dest_lines = ticker_txt.isEmpty() ? cnt_lines_in_row : 1;
+    for (int i = 0; i < min(max_dest_lines, (int)vec_text_lines.size()); ++i) {
       if (!vec_text_lines[i].isEmpty()) visible_lines.push_back(vec_text_lines[i]);
     }
 
@@ -883,12 +895,17 @@ private:
     int x_cord = px_margin + px_width_stopcode + gap;
     int row_y = RowTopY(idx_row);
 
-    // Check if any visible line needs scrolling; if static and already drawn, skip!
+    // Check if any visible line or disruption ticker needs scrolling; if static and already drawn, skip!
     bool any_scroll = false;
     String static_key = String(px_width) + "|";
     for (size_t i = 0; i < visible_lines.size(); ++i) {
       static_key += visible_lines[i] + "\n";
       if (sp_mid.textWidth(visible_lines[i]) > px_width) any_scroll = true;
+    }
+    if (!ticker_txt.isEmpty()) {
+      static_key += "T:" + ticker_txt;
+      // Disruption ticker is drawn in smaller ticker font; measure only when needed
+      any_scroll = true;
     }
     if (!any_scroll && last_mid_drawn[idx_row] == static_key) return;
     last_mid_drawn[idx_row] = any_scroll ? "" : static_key;
@@ -906,27 +923,71 @@ private:
     sp_mid.fillSprite(TFT_BG);
     sp_mid.setTextColor(TFT_TEXT, TFT_BG);
 
-    int active_cnt = (int)visible_lines.size();
-    for (int i = 0; i < active_cnt; ++i) {
-      int dy = CalculateLineDistance_px(slot_h, px_margin_lines, mid_font_h, active_cnt, i);
-      int px_full_string = sp_mid.textWidth(visible_lines[i]);
-
-      if (vec_scroll_cord[i] < (px_full_string * -1)) {
-        vec_scroll_cord[i] = px_width;
+    if (!ticker_txt.isEmpty()) {
+      // Keep destination stationary (or scrolling independently if too long) on top,
+      // and scroll the smaller disruption info cleanly underneath!
+      int y_dest = 0;
+      int y_tick = slot_h - ticker_font_h;
+      if (cnt_rows <= 2) {
+        y_dest = max(0, (slot_h - (mid_font_h + 4 + ticker_font_h)) / 2);
+        y_tick = y_dest + mid_font_h + 4;
+      } else if (cnt_rows == 3) {
+        y_dest = 3;
+        y_tick = max(y_dest + 18, slot_h - ticker_font_h - 2);
       }
 
-      if (px_full_string > px_width) {
-        vec_scroll_cord[i] -= global_settings.px_scrool_per_frame;
-        if (!is_init_cords[i] && i > 0 && visible_lines[i].length()) {
-          vec_scroll_cord[i] = px_width;
-          is_init_cords[i] = true;
+      if (!visible_lines.empty()) {
+        int dest_w = sp_mid.textWidth(visible_lines[0]);
+        if (vec_scroll_cord[0] < (dest_w * -1)) vec_scroll_cord[0] = px_width;
+        if (dest_w > px_width) {
+          vec_scroll_cord[0] -= global_settings.px_scrool_per_frame;
+        } else {
+          vec_scroll_cord[0] = 0;
         }
-      } else {
-        vec_scroll_cord[i] = 0;
-        is_init_cords[i] = false;
+        sp_mid.drawString(visible_lines[0], vec_scroll_cord[0], y_dest);
       }
 
-      sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+      bool same_font = (GetTickerFont() == GetMiddleFont());
+      if (!same_font) {
+        sp_mid.unloadFont();
+        sp_mid.loadFont(GetTickerFont());
+      }
+      int tick_w = sp_mid.textWidth(ticker_txt);
+      if (tick_w > px_width) {
+        if (vec_ticker_x[idx_row] < (tick_w * -1)) vec_ticker_x[idx_row] = px_width;
+        vec_ticker_x[idx_row] -= global_settings.px_scrool_per_frame;
+      } else {
+        vec_ticker_x[idx_row] = 0;
+      }
+      sp_mid.setTextColor(DimColor565(TFT_TEXT, 76), TFT_BG);
+      sp_mid.drawString(ticker_txt, vec_ticker_x[idx_row], y_tick);
+      if (!same_font) {
+        sp_mid.unloadFont();
+        sp_mid.loadFont(GetMiddleFont());
+      }
+    } else {
+      int active_cnt = (int)visible_lines.size();
+      for (int i = 0; i < active_cnt; ++i) {
+        int dy = CalculateLineDistance_px(slot_h, px_margin_lines, mid_font_h, active_cnt, i);
+        int px_full_string = sp_mid.textWidth(visible_lines[i]);
+
+        if (vec_scroll_cord[i] < (px_full_string * -1)) {
+          vec_scroll_cord[i] = px_width;
+        }
+
+        if (px_full_string > px_width) {
+          vec_scroll_cord[i] -= global_settings.px_scrool_per_frame;
+          if (!is_init_cords[i] && i > 0 && visible_lines[i].length()) {
+            vec_scroll_cord[i] = px_width;
+            is_init_cords[i] = true;
+          }
+        } else {
+          vec_scroll_cord[i] = 0;
+          is_init_cords[i] = false;
+        }
+
+        sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+      }
     }
 
     sp_mid.pushSprite(x_cord, row_y);
@@ -998,6 +1059,7 @@ private:
   int sp_mid_h;
   bool use_smooth;
   int mid_font_h;
+  int ticker_font_h;
   int px_max_width_name_text;
   int px_max_width_pri_cd;
   int px_max_width_sec_cd;
@@ -1008,6 +1070,7 @@ private:
   const int px_margin;
   std::vector<std::vector<int>> vec_scrolls_coords;
   std::vector<std::vector<bool>> vec_init_scrolls_coords;
+  std::vector<int> vec_ticker_x;
   std::vector<String> last_left_drawn;
   std::vector<String> last_right_drawn;
   std::vector<String> last_mid_drawn;
@@ -1240,10 +1303,10 @@ private:
           }
         }
 
-        if (sub_rows == 1) {
-          String line = slot.towards;
-          if (!slot.description.isEmpty()) line += " - " + slot.description;
-          clean_str[0] = line;
+        row.ticker_txt = slot.description;
+
+        if (sub_rows == 1 || !slot.description.isEmpty()) {
+          clean_str[0] = slot.towards;
         } else {
           auto splitted = getSplittedStringFromCache(slot.towards);
           size_t cnt_sub = min((size_t)sub_rows, splitted.size());
@@ -1256,9 +1319,6 @@ private:
             // Fall back to full scrolling text on row 0 instead of truncating half the name
             clean_str[0] = slot.towards;
             if (clean_str.size() > 1) clean_str[1] = "";
-          }
-          if (!slot.description.isEmpty() && clean_str.size() > 1) {
-            clean_str[1] = slot.description;
           }
         }
       }
