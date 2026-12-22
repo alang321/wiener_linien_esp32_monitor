@@ -452,8 +452,10 @@ struct DepartureItem {
   int rbl;             // Source RBL / Stop ID
   String name;         // Line name: 2, 18, 71, U3, 74A...
   String towards;      // Direction
-  String description;  // Disruption message (optional)
-  int countdown;       // Minutes until departure
+  String description;   // Disruption message (optional)
+  String time_planned;  // Fixed scheduled ISO timestamp (stable per-trip ID)
+  int countdown;        // Minutes until departure
+  bool has_realtime;    // True when API includes departureTime.timeReal
 };
 
 struct RouteSlot {
@@ -1247,6 +1249,16 @@ public:
 
     std::vector<RouteSlot> slots;
     bool any_real_departure = false;
+    const unsigned long now_ms = millis();
+
+    // Prune dismissed-trip latches for trains that left the API feed (>3 min unseen)
+    for (auto it = dismissed_trips.begin(); it != dismissed_trips.end(); ) {
+      if (now_ms - it->second > 180000UL) {
+        it = dismissed_trips.erase(it);
+      } else {
+        ++it;
+      }
+    }
 
     for (const auto& entry : entries) {
       // Collect matching departures for this selected entry
@@ -1261,7 +1273,26 @@ public:
         dep_line.toUpperCase();
         if (!want_line.isEmpty() && dep_line != want_line) continue;
         if (fallback_towards.isEmpty() && !dep.towards.isEmpty()) fallback_towards = dep.towards;
-        if (entry.min_minutes > 0 && dep.countdown < entry.min_minutes) continue;
+        if (entry.min_minutes > 0) {
+          String trip_key = !dep.time_planned.isEmpty()
+                              ? (String(entry.rbl) + "|" + dep_line + "|" + String(entry.min_minutes) + "|" + dep.time_planned)
+                              : String("");
+          if (dep.countdown < entry.min_minutes) {
+            if (!trip_key.isEmpty()) dismissed_trips[trip_key] = now_ms;
+            continue;
+          }
+          if (!trip_key.isEmpty()) {
+            auto dit = dismissed_trips.find(trip_key);
+            if (dit != dismissed_trips.end()) {
+              // 1-minute hysteresis: ignore 4 -> 5 wobble back onto cutoff; re-show only if >= min + 1
+              if (dep.countdown <= entry.min_minutes) {
+                dit->second = now_ms;
+                continue;
+              }
+              dismissed_trips.erase(dit);
+            }
+          }
+        }
         by_line[dep.name].push_back(dep);
       }
 
@@ -1281,13 +1312,37 @@ public:
       for (auto& kv : by_line) {
         auto& vec = kv.second;
         std::sort(vec.begin(), vec.end(), [](const DepartureItem& a, const DepartureItem& b) {
-          return a.countdown < b.countdown;
+          if (a.countdown != b.countdown) return a.countdown < b.countdown;
+          return a.has_realtime && !b.has_realtime;
         });
-        RouteSlot s;
-        s.name = vec[0].name;
-        s.towards = vec[0].towards;
-        s.description = vec[0].description;
+
+        // Prefer live-tracked departures over untracked timetable-only slots so delayed trains
+        // aren't leapfrogged by missing-timeReal ghosts; fall back when < 2 live trips exist.
+        int live_count = 0;
+        int max_rt_countdown = -1;
         for (const auto& d : vec) {
+          if (d.has_realtime) {
+            live_count++;
+            if (d.countdown > max_rt_countdown) max_rt_countdown = d.countdown;
+          }
+        }
+        std::vector<DepartureItem> filtered;
+        filtered.reserve(vec.size());
+        for (const auto& d : vec) {
+          if (live_count >= 2) {
+            if (!d.has_realtime) continue;
+          } else if (live_count == 1) {
+            if (!d.has_realtime && d.countdown <= max_rt_countdown) continue;
+          }
+          filtered.push_back(d);
+        }
+        if (filtered.empty()) filtered = vec;
+
+        RouteSlot s;
+        s.name = filtered[0].name;
+        s.towards = filtered[0].towards;
+        s.description = filtered[0].description;
+        for (const auto& d : filtered) {
           if (s.countdowns.empty() || s.countdowns.back() != d.countdown) {
             s.countdowns.push_back(d.countdown);
           }
@@ -1569,6 +1624,7 @@ private:
   }
 
   std::vector<RouteSlot> all_slots;
+  std::map<String, unsigned long> dismissed_trips;
   int page_index;
   unsigned long last_page_switch_ms;
   bool showing_status;
@@ -1635,7 +1691,7 @@ String BuildApiUrl(const String& rbl_csv) {
   for (const auto& e : entries) {
     if (std::find(seen_rbls.begin(), seen_rbls.end(), e.rbl) == seen_rbls.end()) {
       seen_rbls.push_back(e.rbl);
-      url += "&rbl=" + String(e.rbl);
+      url += "&stopId=" + String(e.rbl);
     }
   }
   return url;
@@ -1645,14 +1701,16 @@ std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
   std::vector<DepartureItem> items;
   if (json.isEmpty()) return items;
 
-  // Use an ArduinoJson filter so even 4-6 combined RBL stops parse with minimal RAM
-  StaticJsonDocument<640> filter;
+  // Use an ArduinoJson filter so even 4-6 combined stopId stops parse with minimal RAM
+  StaticJsonDocument<896> filter;
   filter["data"]["trafficInfos"][0]["description"] = true;
   filter["data"]["trafficInfos"][0]["relatedLines"] = true;
   filter["data"]["monitors"][0]["locationStop"]["properties"]["attributes"]["rbl"] = true;
   filter["data"]["monitors"][0]["lines"][0]["name"] = true;
   filter["data"]["monitors"][0]["lines"][0]["towards"] = true;
   filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["departureTime"]["countdown"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["departureTime"]["timePlanned"] = true;
+  filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["departureTime"]["timeReal"] = true;
   filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["vehicle"]["name"] = true;
   filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["vehicle"]["towards"] = true;
 
@@ -1700,7 +1758,11 @@ std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
           item.towards = FixJsonMistake(line["towards"].as<String>());
         }
         item.name.trim();
-        item.countdown = dep["departureTime"]["countdown"] | -1;
+        const JsonObject dep_time = dep["departureTime"];
+        item.countdown = dep_time["countdown"] | -1;
+        item.time_planned = dep_time["timePlanned"] | "";
+        const char* tr = dep_time["timeReal"] | "";
+        item.has_realtime = (tr[0] != '\0');
         if (item.countdown < 0 || item.name.isEmpty()) continue;
 
         auto desc_it = lines_to_description.find(item.name);
@@ -1708,13 +1770,15 @@ std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
           item.description = desc_it->second;
         }
 
-        // Deduplicate identical (rbl, name, towards, countdown)
+        // Deduplicate identical (rbl, name, towards, time_planned, countdown); prefer live entry
         bool exists = false;
-        for (const auto& existing : items) {
+        for (auto& existing : items) {
           if (existing.rbl == item.rbl
               && existing.name == item.name
               && existing.towards == item.towards
+              && existing.time_planned == item.time_planned
               && existing.countdown == item.countdown) {
+            if (item.has_realtime && !existing.has_realtime) existing.has_realtime = true;
             exists = true;
             break;
           }
