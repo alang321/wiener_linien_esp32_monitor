@@ -1081,12 +1081,9 @@ private:
       sp_tick.fillSprite(TFT_BG);
       sp_tick.setTextColor(TFT_TEXT, TFT_BG);
       tick_scroll_idx[idx_row].drawClipped(sp_tick, vec_ticker_x[idx_row], 0, icon_area, px_width);
-      // Mask left edge and draw crisp stationary (i) info icon
+      // Mask left edge and draw crisp stationary (i) info icon (LED-pixelated or smooth)
       sp_tick.fillRect(0, 0, icon_area, tick_h, TFT_BG);
-      int iy = max(0, min(tick_h - 14, 3));
-      sp_tick.fillRoundRect(0, iy, 14, 14, 7, TFT_TEXT);
-      sp_tick.fillRect(6, iy + 2, 2, 2, TFT_BG);
-      sp_tick.fillRect(6, iy + 6, 2, 5, TFT_BG);
+      sp_tick.drawString(WL_INFO_UTF8, 0, 0);
       sp_tick.pushSprite(x_cord, row_y + y_tick);
       return;
     }

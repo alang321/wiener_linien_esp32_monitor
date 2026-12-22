@@ -10,8 +10,35 @@ import struct
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_PATH = "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Bold.ttf"
+SMALL_LED_FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 UBAHN_CP = 0xE001
+INFO_CP = 0xE002
 UBAHN_PILL_BASE_CP = 0xE010  # U1..U6 -> U+E011..U+E016
+
+# Symmetric 5x7 LED digits for small 2x2-block info/4-row font (wl_font_16: 14px tall)
+DIGITS_5x7 = {
+    "0": [".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."],
+    "1": ["..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."],
+    "2": [".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"],
+    "3": [".###.", "#...#", "....#", "..##.", "....#", "#...#", ".###."],
+    "4": ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
+    "5": ["#####", "#....", "####.", "....#", "....#", "#...#", ".###."],
+    "6": [".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###."],
+    "7": ["#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."],
+    "8": [".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."],
+    "9": [".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."],
+}
+
+# Symmetric 7x7 LED dot-matrix (i) circle icon (14x14px @ block=2)
+INFO_ICON_7x7 = [
+    "..###..",
+    ".##.##.",
+    "#######",
+    "###.###",
+    "###.###",
+    ".##.##.",
+    "..###..",
+]
 
 # Crisp 5x7 pixel-art cutout glyphs for 4-row LED U-Bahn pills (18x11 grid @ block=2)
 PILL_GLYPHS_5x7 = {
@@ -489,7 +516,7 @@ def render_ubahn_pill_smooth(digit: str, px_size: int, font_path: str):
     return hi.resize((side, side), Image.LANCZOS), side, side
 
 
-def build_vlw(font_path: str, grid_h: int, block: int, digit_table: dict, digits_only: bool = False) -> bytes:
+def build_vlw(font_path: str, grid_h: int, block: int, digit_table: dict, digits_only: bool = False, thresh: int = 115) -> bytes:
     font = ImageFont.truetype(font_path, grid_h)
     ascent, descent = font.getmetrics()
 
@@ -497,7 +524,7 @@ def build_vlw(font_path: str, grid_h: int, block: int, digit_table: dict, digits
     sample_digit_h = len(next(iter(digit_table.values())))
     ascent_grid = max(ascent, sample_digit_h + 1)
     ascent_px = ascent_grid * block
-    descent_px = max(2, descent) * block
+    descent_px = max(2, min(descent, 3)) * block
     total_px = ascent_px + descent_px
 
     # Minimum dark LED spacing between consecutive characters
@@ -534,25 +561,31 @@ def build_vlw(font_path: str, grid_h: int, block: int, digit_table: dict, digits
 
         grid = Image.new("L", (gw, gh), 0)
         ImageDraw.Draw(grid).text((-x0, -y0), ch, font=font, fill=255, anchor="ls")
-        img = apply_led_blocks(grid, block, thresh=115)
+        img = apply_led_blocks(grid, block, thresh=thresh)
 
         w, h = img.size
-        dX = max(0, x0) * block
+        dX = 0
         # Guaranteed clean breathing space so letters NEVER touch!
         nat_adv = max(1, int(round(font.getlength(ch)))) * block
-        adv = max(dX + w + min_gap_px, nat_adv + (min_gap_px // 2))
+        adv = max(w + min_gap_px, nat_adv + (min_gap_px // 2))
         dY = (-y0) * block
         glyphs.append((cp, w, h, adv, dY, dX, img.tobytes()))
 
     # Custom monochrome Vienna U-Bahn cube at U+E001 aligned to digit height
-    u_h_grid = max(9, sample_digit_h - (2 if block >= 3 else 1))
-    u_img, uw, uh = render_ubahn_cube_led(u_h_grid, block, font_path)
+    u_h_grid = max(7, sample_digit_h - (2 if block >= 3 else (0 if sample_digit_h <= 7 else 1)))
+    u_img, uw, uh = render_ubahn_cube_led(u_h_grid, block, FONT_PATH)
     u_dY = uh + ((sample_digit_h * block - uh) // 2)
     u_adv = uw + (block + max(1, block // 2) if block >= 2 else 3)
     glyphs.append((UBAHN_CP, uw, uh, u_adv, u_dY, 0, u_img.tobytes()))
 
-    # Pixelated LED Vienna U-Bahn pills U1..U6 at U+E011..U+E016 (for primary fonts block >= 2)
-    if block >= 2:
+    # Pixelated LED (i) info icon at U+E002 for disruption ticker
+    if not digits_only and sample_digit_h <= 7:
+        i_img = apply_led_blocks(rows_to_grid(INFO_ICON_7x7), block, thresh=128)
+        iw, ih = i_img.size
+        glyphs.append((INFO_CP, iw, ih, iw + block * 2, ih, 0, i_img.tobytes()))
+
+    # Pixelated LED Vienna U-Bahn squares U1..U6 at U+E011..U+E016 (for primary fonts)
+    if block >= 2 and sample_digit_h >= 11:
         for d_idx in range(1, 7):
             p_img, pw, ph = render_ubahn_pill_led(str(d_idx), block, sample_digit_h)
             p_dY = ph + ((sample_digit_h * block - ph) // 2)
@@ -620,6 +653,18 @@ def build_vlw_smooth(font_path: str, px_size: int, digits_only: bool = False) ->
     u_adv = box + max(3, px_size // 10)
     glyphs.append((UBAHN_CP, box, box, u_adv, u_dY, 0, u_img.tobytes()))
 
+    if px_size == 16:
+        # Smooth anti-aliased (i) info icon at U+E002
+        sz, sc = 14, 4
+        hi = Image.new("L", (sz * sc, sz * sc), 0)
+        dd = ImageDraw.Draw(hi)
+        dd.ellipse([0, 0, sz * sc - 1, sz * sc - 1], fill=255)
+        dd.rectangle([6 * sc, 2 * sc, 8 * sc - 1, 4 * sc - 1], fill=0)
+        dd.rectangle([6 * sc, 6 * sc, 8 * sc - 1, 11 * sc - 1], fill=0)
+        i_img = hi.resize((sz, sz), Image.LANCZOS)
+        i_dY = cap_h + max(0, (sz - cap_h) // 2)
+        glyphs.append((INFO_CP, sz, sz, sz + 4, i_dY, 0, i_img.tobytes()))
+
     if px_size >= 22:
         for d_idx in range(1, 7):
             p_img, pw, ph = render_ubahn_pill_smooth(str(d_idx), px_size, font_path)
@@ -644,10 +689,10 @@ def build_vlw_smooth(font_path: str, px_size: int, digits_only: bool = False) ->
 
 def write_header(out_path: str) -> None:
     led_specs = [
-        ("wl_font_42", 18, 3, DIGITS_7x11, True),   # 33px tall chunky 3x3 LED (1-2 rows line & countdown)
-        ("wl_font_32", 18, 2, DIGITS_8x15, True),   # 30px tall condensed 2x2 LED (3 rows line & countdown; 1-2 row bus suffix)
-        ("wl_font_22", 12, 2, DIGITS_7x11, False),  # 22px blocky 2x2 LED (1-3 rows dest; 4 rows line & countdown)
-        ("wl_font_16", 17, 1, DIGITS_7x11, False),  # 17px crisp pixel LED (4 rows dest & 3-4 row secondary countdown)
+        ("wl_font_42", FONT_PATH, 18, 3, DIGITS_7x11, True, 115),            # 33px tall chunky 3x3 LED (1-2 rows line & countdown)
+        ("wl_font_32", FONT_PATH, 18, 2, DIGITS_8x15, True, 115),            # 30px tall condensed 2x2 LED (3 rows line & countdown; 1-2 row bus suffix)
+        ("wl_font_22", FONT_PATH, 12, 2, DIGITS_7x11, False, 115),           # 22px blocky 2x2 LED (1-3 rows dest; 4 rows line & countdown)
+        ("wl_font_16", SMALL_LED_FONT_PATH, 9, 2, DIGITS_5x7, False, 105),   # 14px blocky 2x2 LED (info ticker, 4 rows dest & 4-row secondary)
     ]
     smooth_specs = [
         ("wl_smooth_42", 40, True),
@@ -659,10 +704,11 @@ def write_header(out_path: str) -> None:
     total = 0
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("// Auto-generated Vienna LED dot-matrix & smooth condensed fonts (VLW)\n")
-        f.write("// Full German UTF-8 (ÄÖÜäöüß) + monochrome Vienna [U] cube (U+E001)\n")
+        f.write("// Full German UTF-8 (ÄÖÜäöüß) + monochrome Vienna [U] cube (U+E001) + (i) icon (U+E002)\n")
         f.write("#pragma once\n")
         f.write("#include <Arduino.h>\n\n")
         f.write('#define WL_UBAHN_UTF8 "\\xEE\\x80\\x81"\n')
+        f.write('#define WL_INFO_UTF8 "\\xEE\\x80\\x82"\n')
         f.write('#define WL_U1_UTF8 "\\xEE\\x80\\x91"\n')
         f.write('#define WL_U2_UTF8 "\\xEE\\x80\\x92"\n')
         f.write('#define WL_U3_UTF8 "\\xEE\\x80\\x93"\n')
@@ -670,8 +716,8 @@ def write_header(out_path: str) -> None:
         f.write('#define WL_U5_UTF8 "\\xEE\\x80\\x95"\n')
         f.write('#define WL_U6_UTF8 "\\xEE\\x80\\x96"\n\n')
 
-        for var_name, grid_h, block, dtab, digits_only in led_specs:
-            data = build_vlw(FONT_PATH, grid_h, block, dtab, digits_only=digits_only)
+        for var_name, fpath, grid_h, block, dtab, digits_only, thresh in led_specs:
+            data = build_vlw(fpath, grid_h, block, dtab, digits_only=digits_only, thresh=thresh)
             total += len(data)
             f.write(f"// {var_name}: grid={grid_h} block={block}x, {len(data)} bytes\n")
             f.write(f"const uint8_t {var_name}[] PROGMEM = {{\n")
