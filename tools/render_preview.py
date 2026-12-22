@@ -173,8 +173,8 @@ def render_screen(fonts: dict, cnt_rows: int, items: list, fg_hex="#FFB414", bg_
         return text_width(secf, sec) if sec else 0
 
     max_l = max((meas_left(it[0]) for it in items[:cnt_rows]), default=1)
-    max_pri = max((meas_pri(it[2]) for it in items[:cnt_rows]), default=0)
-    max_sec = max((meas_sec(it[3]) for it in items[:cnt_rows]), default=0)
+    max_pri = max([meas_pri("88")] + [meas_pri(it[2]) for it in items[:cnt_rows]])
+    max_sec = max([meas_sec("88")] + [meas_sec(it[3]) for it in items[:cnt_rows]])
     max_r = max(1, max_pri + ((sec_gap + max_sec) if max_sec > 0 else 0))
 
     img = Image.new("RGB", (W, H), bg_rgb)

@@ -727,7 +727,11 @@ public:
     if (sig == last_layout_sig) return;
     last_layout_sig = sig;
 
-    int max_l = 0, max_p = 0, max_s = 0;
+    // Reserve fixed 2-digit width ("88") for both countdown columns so transitions
+    // between 1-digit and 2-digit times never shift the layout or trigger redraws.
+    int max_l = 0;
+    int max_p = MeasurePrimaryCountdownWidth("88");
+    int max_s = MeasureSecondaryCountdownWidth("88");
     for (int i = 0; i < n; ++i) {
       max_l = max(max_l, MeasureLeftSlotWidth(entities[i].right_txt));
       max_p = max(max_p, MeasurePrimaryCountdownWidth(entities[i].left_txt));
