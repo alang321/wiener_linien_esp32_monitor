@@ -418,10 +418,10 @@ struct GlobalSettings {
   static constexpr int ms_error_resset_delay = 10 * 1000;
   static constexpr int ms_task_delay_resset_button = 1000;
   static constexpr int ms_task_delay_data_update = 15 * 1000;
-  static constexpr int ms_task_delay_screen_update = 30;
+  static constexpr int ms_task_delay_screen_update = 18;
   static constexpr int ms_page_cycle_interval = 10 * 1000;
   static constexpr int size_start_instruction_font = 4;
-  static constexpr int px_scrool_per_frame = 2;
+  static constexpr int px_scrool_per_frame = 1;
 
 private:
   Config config;
@@ -550,6 +550,9 @@ public:
     : sp_mid(&tft),
       sp_mid_w(0),
       sp_mid_h(0),
+      sp_tick(&tft),
+      sp_tick_w(0),
+      sp_tick_h(0),
       use_smooth(use_smooth),
       px_max_width_name_text(0),
       px_max_width_pri_cd(0),
@@ -559,17 +562,21 @@ public:
       cnt_rows(constrain(cnt_rows, 1, 4)),
       cnt_lines_in_row(cnt_rows >= 3 ? 1 : nLinesInRowCount),
       px_margin(6),
-      px_min_text_sprite(std::numeric_limits<int>::max()) {
+      px_min_text_sprite(std::numeric_limits<int>::max()),
+      lines_dirty(true) {
     vec_scrolls_coords.resize(this->cnt_rows, std::vector<int>(this->cnt_lines_in_row, 0));
     vec_init_scrolls_coords.resize(this->cnt_rows, std::vector<bool>(this->cnt_lines_in_row, false));
-    vec_ticker_x.resize(this->cnt_rows, 0);
+    vec_ticker_x.resize(this->cnt_rows, 18);
     last_left_drawn.resize(this->cnt_rows, "");
     last_right_drawn.resize(this->cnt_rows, "");
     last_mid_drawn.resize(this->cnt_rows, "");
+    last_dest_drawn.resize(this->cnt_rows, "");
+    last_tick_str.resize(this->cnt_rows, "");
+    last_tick_w.resize(this->cnt_rows, 0);
+    sp_tick.setTextWrap(false, false);
+    sp_tick.loadFont(GetTickerFont());
+    ticker_font_h = sp_tick.fontHeight();
     sp_mid.setTextWrap(false, false);
-    sp_mid.loadFont(GetTickerFont());
-    ticker_font_h = sp_mid.fontHeight();
-    sp_mid.unloadFont();
     sp_mid.loadFont(GetMiddleFont());
     mid_font_h = sp_mid.fontHeight();
   }
@@ -577,6 +584,8 @@ public:
   ~Screen() {
     sp_mid.unloadFont();
     sp_mid.deleteSprite();
+    sp_tick.unloadFont();
+    sp_tick.deleteSprite();
   }
 
   void ResetLayout() {
@@ -584,10 +593,15 @@ public:
     px_max_width_pri_cd = 0;
     px_max_width_sec_cd = 0;
     px_min_text_sprite = std::numeric_limits<int>::max();
+    last_layout_sig = "";
+    lines_dirty = true;
     for (int i = 0; i < cnt_rows; ++i) {
       last_left_drawn[i] = "";
       last_right_drawn[i] = "";
       last_mid_drawn[i] = "";
+      last_dest_drawn[i] = "";
+      last_tick_str[i] = "";
+      last_tick_w[i] = 0;
     }
     FullResetScroll();
   }
@@ -638,8 +652,21 @@ public:
   int GetRowCount() const { return cnt_rows; }
 
   void PrepareLayout(const std::vector<ScreenEntity>& entities) {
-    int max_l = 0, max_p = 0, max_s = 0;
     int n = min((int)entities.size(), cnt_rows);
+    String sig;
+    sig.reserve(64);
+    for (int i = 0; i < n; ++i) {
+      sig += entities[i].right_txt;
+      sig += '|';
+      sig += entities[i].left_txt;
+      sig += '|';
+      sig += entities[i].secondary_txt;
+      sig += ';';
+    }
+    if (sig == last_layout_sig) return;
+    last_layout_sig = sig;
+
+    int max_l = 0, max_p = 0, max_s = 0;
     for (int i = 0; i < n; ++i) {
       max_l = max(max_l, MeasureLeftSlotWidth(entities[i].right_txt));
       max_p = max(max_p, MeasurePrimaryCountdownWidth(entities[i].left_txt));
@@ -651,18 +678,13 @@ public:
 
   void SetRow(const ScreenEntity& monitor, int idx_row) {
     if (idx_row >= cnt_rows) return;
-
-    int left_w = MeasureLeftSlotWidth(monitor.right_txt);
-    SetMaxNameTextWidth_px(left_w);
-
-    int pri_w = MeasurePrimaryCountdownWidth(monitor.left_txt);
-    int sec_w = MeasureSecondaryCountdownWidth(monitor.secondary_txt);
-    SetMaxCountdownWidths_px(pri_w, sec_w);
-
     DrawLeftSlot(monitor.right_txt, idx_row);
     DrawRightSlot(monitor.left_txt, monitor.secondary_txt, idx_row);
     DrawMiddleText(monitor.lines, monitor.ticker_txt, idx_row);
-    drawLines();
+    if (lines_dirty && idx_row == cnt_rows - 1) {
+      drawLines();
+      lines_dirty = false;
+    }
   }
 
   bool IsEnoughSpaceForMiddleText(const String& str) {
@@ -692,8 +714,9 @@ public:
         vec_scrolls_coords[i][j] = 0;
         vec_init_scrolls_coords[i][j] = false;
       }
-      if (i < vec_ticker_x.size()) vec_ticker_x[i] = 0;
+      if (i < vec_ticker_x.size()) vec_ticker_x[i] = 18;
       last_mid_drawn[i] = "";
+      last_dest_drawn[i] = "";
     }
   }
 
@@ -704,8 +727,9 @@ public:
           vec_scrolls_coords[i][j] = 0;
           vec_init_scrolls_coords[i][j] = false;
         }
-        if (i < vec_ticker_x.size()) vec_ticker_x[i] = 0;
+        if (i < vec_ticker_x.size()) vec_ticker_x[i] = 18;
         last_mid_drawn[i] = "";
+        last_dest_drawn[i] = "";
       }
     }
   }
@@ -910,6 +934,84 @@ private:
     if (!any_scroll && last_mid_drawn[idx_row] == static_key) return;
     last_mid_drawn[idx_row] = any_scroll ? "" : static_key;
 
+    if (!ticker_txt.isEmpty()) {
+      // Keep destination stationary (or scrolling independently if too long) on top,
+      // and scroll the smaller disruption ticker in its own persistent sprite (zero font reloads!)
+      int y_dest = 0;
+      int y_tick = slot_h - ticker_font_h;
+      if (cnt_rows <= 2) {
+        y_dest = max(0, (slot_h - (mid_font_h + 4 + ticker_font_h)) / 2);
+        y_tick = y_dest + mid_font_h + 4;
+      } else if (cnt_rows == 3) {
+        y_dest = 3;
+        y_tick = max(y_dest + 18, slot_h - ticker_font_h - 2);
+      }
+
+      // Top strip: destination (only redraw when scrolling or text/width changed)
+      int top_h = max(1, y_tick);
+      String dest_str = visible_lines.empty() ? "" : visible_lines[0];
+      int dest_w = dest_str.isEmpty() ? 0 : sp_mid.textWidth(dest_str);
+      bool dest_scrolls = (dest_w > px_width);
+      String dest_key = String(px_width) + "|" + String(top_h) + "|" + dest_str;
+      if (dest_scrolls || last_dest_drawn[idx_row] != dest_key) {
+        last_dest_drawn[idx_row] = dest_scrolls ? "" : dest_key;
+        if (sp_mid_w != px_width || sp_mid_h != top_h) {
+          sp_mid.deleteSprite();
+          sp_mid.createSprite(px_width, top_h);
+          sp_mid.setTextWrap(false, false);
+          sp_mid_w = px_width;
+          sp_mid_h = top_h;
+        }
+        sp_mid.fillSprite(TFT_BG);
+        sp_mid.setTextColor(TFT_TEXT, TFT_BG);
+        if (!dest_str.isEmpty()) {
+          if (dest_scrolls) {
+            if (vec_scroll_cord[0] < (dest_w * -1)) vec_scroll_cord[0] = px_width;
+            vec_scroll_cord[0] -= global_settings.px_scrool_per_frame;
+          } else {
+            vec_scroll_cord[0] = 0;
+          }
+          sp_mid.drawString(dest_str, vec_scroll_cord[0], y_dest);
+        }
+        sp_mid.pushSprite(x_cord, row_y);
+      }
+
+      // Bottom strip: disruption ticker with pinned (i) icon + full-brightness text
+      int tick_h = max(1, slot_h - y_tick);
+      if (sp_tick_w != px_width || sp_tick_h != tick_h) {
+        sp_tick.deleteSprite();
+        sp_tick.createSprite(px_width, tick_h);
+        sp_tick.setTextWrap(false, false);
+        sp_tick_w = px_width;
+        sp_tick_h = tick_h;
+      }
+      if (last_tick_str[idx_row] != ticker_txt) {
+        last_tick_str[idx_row] = ticker_txt;
+        last_tick_w[idx_row] = sp_tick.textWidth(ticker_txt);
+      }
+      const int icon_area = 18;
+      int avail_w = max(10, px_width - icon_area);
+      int tick_w = last_tick_w[idx_row];
+      if (tick_w > avail_w) {
+        if (vec_ticker_x[idx_row] < icon_area - tick_w) vec_ticker_x[idx_row] = px_width;
+        vec_ticker_x[idx_row] -= global_settings.px_scrool_per_frame;
+      } else {
+        vec_ticker_x[idx_row] = icon_area;
+      }
+      sp_tick.fillSprite(TFT_BG);
+      sp_tick.setTextColor(TFT_TEXT, TFT_BG);
+      sp_tick.drawString(ticker_txt, vec_ticker_x[idx_row], 0);
+      // Mask left edge and draw crisp stationary (i) info icon
+      sp_tick.fillRect(0, 0, icon_area, tick_h, TFT_BG);
+      int iy = max(0, min(tick_h - 14, 3));
+      sp_tick.fillRoundRect(0, iy, 14, 14, 7, TFT_TEXT);
+      sp_tick.fillRect(6, iy + 2, 2, 2, TFT_BG);
+      sp_tick.fillRect(6, iy + 6, 2, 5, TFT_BG);
+      sp_tick.pushSprite(x_cord, row_y + y_tick);
+      return;
+    }
+
+    last_dest_drawn[idx_row] = "";
     // Resize reusable middle sprite only when dimensions change (zero per-frame malloc!)
     if (sp_mid_w != px_width || sp_mid_h != slot_h) {
       sp_mid.deleteSprite();
@@ -923,71 +1025,27 @@ private:
     sp_mid.fillSprite(TFT_BG);
     sp_mid.setTextColor(TFT_TEXT, TFT_BG);
 
-    if (!ticker_txt.isEmpty()) {
-      // Keep destination stationary (or scrolling independently if too long) on top,
-      // and scroll the smaller disruption info cleanly underneath!
-      int y_dest = 0;
-      int y_tick = slot_h - ticker_font_h;
-      if (cnt_rows <= 2) {
-        y_dest = max(0, (slot_h - (mid_font_h + 4 + ticker_font_h)) / 2);
-        y_tick = y_dest + mid_font_h + 4;
-      } else if (cnt_rows == 3) {
-        y_dest = 3;
-        y_tick = max(y_dest + 18, slot_h - ticker_font_h - 2);
+    int active_cnt = (int)visible_lines.size();
+    for (int i = 0; i < active_cnt; ++i) {
+      int dy = CalculateLineDistance_px(slot_h, px_margin_lines, mid_font_h, active_cnt, i);
+      int px_full_string = sp_mid.textWidth(visible_lines[i]);
+
+      if (vec_scroll_cord[i] < (px_full_string * -1)) {
+        vec_scroll_cord[i] = px_width;
       }
 
-      if (!visible_lines.empty()) {
-        int dest_w = sp_mid.textWidth(visible_lines[0]);
-        if (vec_scroll_cord[0] < (dest_w * -1)) vec_scroll_cord[0] = px_width;
-        if (dest_w > px_width) {
-          vec_scroll_cord[0] -= global_settings.px_scrool_per_frame;
-        } else {
-          vec_scroll_cord[0] = 0;
-        }
-        sp_mid.drawString(visible_lines[0], vec_scroll_cord[0], y_dest);
-      }
-
-      bool same_font = (GetTickerFont() == GetMiddleFont());
-      if (!same_font) {
-        sp_mid.unloadFont();
-        sp_mid.loadFont(GetTickerFont());
-      }
-      int tick_w = sp_mid.textWidth(ticker_txt);
-      if (tick_w > px_width) {
-        if (vec_ticker_x[idx_row] < (tick_w * -1)) vec_ticker_x[idx_row] = px_width;
-        vec_ticker_x[idx_row] -= global_settings.px_scrool_per_frame;
-      } else {
-        vec_ticker_x[idx_row] = 0;
-      }
-      sp_mid.setTextColor(DimColor565(TFT_TEXT, 76), TFT_BG);
-      sp_mid.drawString(ticker_txt, vec_ticker_x[idx_row], y_tick);
-      if (!same_font) {
-        sp_mid.unloadFont();
-        sp_mid.loadFont(GetMiddleFont());
-      }
-    } else {
-      int active_cnt = (int)visible_lines.size();
-      for (int i = 0; i < active_cnt; ++i) {
-        int dy = CalculateLineDistance_px(slot_h, px_margin_lines, mid_font_h, active_cnt, i);
-        int px_full_string = sp_mid.textWidth(visible_lines[i]);
-
-        if (vec_scroll_cord[i] < (px_full_string * -1)) {
+      if (px_full_string > px_width) {
+        vec_scroll_cord[i] -= global_settings.px_scrool_per_frame;
+        if (!is_init_cords[i] && i > 0 && visible_lines[i].length()) {
           vec_scroll_cord[i] = px_width;
+          is_init_cords[i] = true;
         }
-
-        if (px_full_string > px_width) {
-          vec_scroll_cord[i] -= global_settings.px_scrool_per_frame;
-          if (!is_init_cords[i] && i > 0 && visible_lines[i].length()) {
-            vec_scroll_cord[i] = px_width;
-            is_init_cords[i] = true;
-          }
-        } else {
-          vec_scroll_cord[i] = 0;
-          is_init_cords[i] = false;
-        }
-
-        sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+      } else {
+        vec_scroll_cord[i] = 0;
+        is_init_cords[i] = false;
       }
+
+      sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
     }
 
     sp_mid.pushSprite(x_cord, row_y);
@@ -1006,10 +1064,12 @@ private:
     if (px_w > px_max_width_name_text) {
       px_max_width_name_text = px_w;
       tft.fillScreen(TFT_BG);
+      lines_dirty = true;
       for (int i = 0; i < cnt_rows; ++i) {
         last_left_drawn[i] = "";
         last_right_drawn[i] = "";
         last_mid_drawn[i] = "";
+        last_dest_drawn[i] = "";
       }
     }
   }
@@ -1026,10 +1086,12 @@ private:
     }
     if (changed) {
       tft.fillScreen(TFT_BG);
+      lines_dirty = true;
       for (int i = 0; i < cnt_rows; ++i) {
         last_left_drawn[i] = "";
         last_right_drawn[i] = "";
         last_mid_drawn[i] = "";
+        last_dest_drawn[i] = "";
       }
     }
   }
@@ -1057,6 +1119,9 @@ private:
   TFT_eSprite sp_mid;
   int sp_mid_w;
   int sp_mid_h;
+  TFT_eSprite sp_tick;
+  int sp_tick_w;
+  int sp_tick_h;
   bool use_smooth;
   int mid_font_h;
   int ticker_font_h;
@@ -1074,6 +1139,11 @@ private:
   std::vector<String> last_left_drawn;
   std::vector<String> last_right_drawn;
   std::vector<String> last_mid_drawn;
+  std::vector<String> last_dest_drawn;
+  std::vector<String> last_tick_str;
+  std::vector<int> last_tick_w;
+  String last_layout_sig;
+  bool lines_dirty;
   int px_min_text_sprite;
 };
 
@@ -3160,6 +3230,7 @@ void ScreenUpdateTask(void* pvParameters) {
   const int delay_ms = global_settings.ms_task_delay_screen_update;
   float applied_bright = -1.0f;
   bool prev_in_night = false;
+  TickType_t last_wake = xTaskGetTickCount();
 
   while (true) {
     // Automatically clear manual overrides in the morning when night window ends
@@ -3188,6 +3259,7 @@ void ScreenUpdateTask(void* pvParameters) {
         xSemaphoreGive(dataMutex);
       }
       vTaskDelay(pdMS_TO_TICKS(200));
+      last_wake = xTaskGetTickCount();
       continue;
     }
 
@@ -3202,6 +3274,7 @@ void ScreenUpdateTask(void* pvParameters) {
         g_display_is_asleep = true;
       }
       vTaskDelay(pdMS_TO_TICKS(100));
+      last_wake = xTaskGetTickCount();
       continue;
     }
 
@@ -3213,6 +3286,7 @@ void ScreenUpdateTask(void* pvParameters) {
       g_display_is_asleep = false;
       g_need_full_redraw = true;
       applied_bright = 1.0f;
+      last_wake = xTaskGetTickCount();
     }
 
     // Smoothly glide backlight toward target (imperceptible during sunset/wake)
@@ -3239,7 +3313,7 @@ void ScreenUpdateTask(void* pvParameters) {
       xSemaphoreGive(dataMutex);
     }
 
-    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(delay_ms));
   }
 }
 
