@@ -9,6 +9,7 @@ A fork of [coppermilk/wiener_linien_esp32_monitor](https://github.com/coppermilk
 - **Clean local web UI & buttonless operation:** Always-on settings at `http://wienerlinien.local/` (live no-reboot saves, clickable 2.4 GHz Wi-Fi scanner, instant display on/off & brightness slider), captive-portal AP setup (`wl-monitor-ap` / `wienerlinien`), browser/CLI **OTA firmware updates** (`/update`), and 5× power-cycle Wi-Fi reset.
 - **Vienna sunset dimming & Night Mode:** Smooth NOAA solar-elevation dimming around Vienna sunset/sunrise plus scheduled Night Mode (ST7789 sleep, pauses API polling) with temporary wake-up.
 - **Polite real-time polling:** Live Wiener Linien OGD Monitor API (`/ogd_realtime/monitor`) polled every 15s in a single bundled request with automatic error backoff & recovery.
+- **Custom buttonless 3D-printed case:** True-to-life Vienna tram stop pole & housing STLs included in [`3d_models/`](3d_models/) (no exposed physical buttons needed thanks to web config, OTA updates, and 5× power-cycle recovery).
 - **Local toolchain & pixel-exact previewer:** Reproducible `Makefile` (`make build`, `make flash`, `make ota`, `make preview`) + Python font generator (`tools/generate_wl_fonts.py`), stop DB builder (`tools/generate_stops_header.py`), and 320×170 pixel-exact simulator (`tools/render_preview.py`).
 
 ---
