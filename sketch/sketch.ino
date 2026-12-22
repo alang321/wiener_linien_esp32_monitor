@@ -1335,6 +1335,32 @@ public:
     page_index = 0;
   }
 
+  String toDeparturesJson() const {
+    DynamicJsonDocument doc(2048);
+    doc["status"] = g_status_message;
+    doc["display_on"] = (ComputeTargetBrightness() > 0);
+    doc["in_night"] = IsInNightWindow();
+    doc["color"] = global_settings.GetConfig().GetTextColorAsString();
+    JsonArray arr = doc.createNestedArray("rows");
+    for (const auto& s : all_slots) {
+      JsonObject o = arr.createNestedObject();
+      o["line"] = s.name;
+      String tw = s.towards;
+      tw.replace(WL_UBAHN_UTF8, "[U]");
+      o["towards"] = tw;
+      String desc = s.description;
+      desc.replace(WL_UBAHN_UTF8, "[U]");
+      o["info"] = desc;
+      JsonArray cds = o.createNestedArray("cd");
+      for (size_t i = 0; i < s.countdowns.size() && i < 2; ++i) {
+        cds.add(s.countdowns[i]);
+      }
+    }
+    String out;
+    serializeJson(doc, out);
+    return out;
+  }
+
   void updateScreen() {
     if (g_status_message.length() > 0 && all_slots.empty()) {
       drawStatusScreen(g_status_message);
@@ -1980,8 +2006,33 @@ static const char* kCommonCss =
   "header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;}"
   "h1{font-size:1.15rem;font-weight:600;letter-spacing:-.01em;margin:0;}"
   ".sub{font-size:.8rem;color:var(--muted);margin-top:2px;}"
-  ".tram-scene{margin:0 0 14px;border-radius:10px;background:linear-gradient(180deg,#161920 0%,#13161b 100%);border:1px solid var(--line);padding:8px 12px 6px;overflow:hidden;}"
+  ".tram-scene{position:relative;margin:0 0 12px;border-radius:11px;background:linear-gradient(180deg,#161a24 0%,#12151b 100%);border:1px solid var(--line);padding:6px 0 4px;overflow:hidden;cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;}"
+  ".tram-scene.sky-sunset{background:linear-gradient(180deg,#1c1824 0%,#281e1c 58%,#14161c 100%);}"
+  ".tram-scene.sky-night{background:linear-gradient(180deg,#0d1018 0%,#131826 65%,#101319 100%);}"
   ".tram-scene svg{display:block;width:100%;height:auto;}"
+  "@keyframes bimGlide{0%{transform:translateX(-245px);}26%{transform:translateX(85px);}66%{transform:translateX(85px);}100%{transform:translateX(440px);}}"
+  "@keyframes starTwinkle{0%,100%{opacity:.25;}50%{opacity:.85;}}"
+  "@keyframes bellPop{0%{opacity:1;transform:translateY(0) scale(.9);}100%{opacity:0;transform:translateY(-14px) scale(1.08);}}"
+  ".bim-mover{animation:bimGlide 15s cubic-bezier(.35,.04,.28,1) infinite;}"
+  ".tram-scene:hover .bim-mover{animation-play-state:paused;}"
+  ".star{animation:starTwinkle 3.4s ease-in-out infinite;}"
+  ".bim-toast{position:absolute;top:7px;left:12px;font-size:.72rem;font-weight:600;letter-spacing:.03em;color:var(--amber);pointer-events:none;opacity:0;}"
+  ".bim-toast.pop{animation:bellPop .9s ease-out forwards;}"
+  ".led-case{background:#0b0d07;border:1px solid #2b2720;border-top:3px solid var(--red);border-radius:11px;padding:10px 13px;margin-bottom:12px;box-shadow:inset 0 0 18px rgba(0,0,0,.75);}"
+  ".led-row{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid #181a12;}"
+  ".led-row:last-child{border-bottom:none;padding-bottom:2px;}"
+  ".led-row:first-child{padding-top:2px;}"
+  ".led-line{min-width:34px;font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-weight:700;font-size:1.05rem;color:var(--amber);text-shadow:0 0 8px rgba(255,180,20,.32);}"
+  ".led-ub{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:5px;background:var(--amber);color:#0b0d07;font-size:.86rem;font-weight:800;text-shadow:none;box-shadow:0 0 8px rgba(255,180,20,.28);}"
+  ".led-mid{flex:1;min-width:0;}"
+  ".led-dest{font-size:.92rem;color:var(--amber);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 0 6px rgba(255,180,20,.22);}"
+  ".led-u{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:3px;background:var(--amber);color:#0b0d07;font-size:.66rem;font-weight:800;vertical-align:1px;margin-left:3px;text-shadow:none;}"
+  ".led-info{font-size:.73rem;color:var(--amber);opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;}"
+  ".led-i{display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;border-radius:50%;background:var(--amber);color:#0b0d07;font-size:.62rem;font-weight:800;margin-right:4px;vertical-align:1px;}"
+  ".led-cds{display:flex;align-items:baseline;gap:6px;flex:none;font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;}"
+  ".led-p{min-width:22px;text-align:right;font-size:1.18rem;font-weight:700;color:var(--amber);text-shadow:0 0 9px rgba(255,180,20,.38);}"
+  ".led-s{min-width:20px;text-align:left;font-size:.84rem;font-weight:600;color:var(--amber);opacity:.55;}"
+  ".led-empty{text-align:center;padding:8px 0;font-size:.82rem;color:var(--amber);opacity:.65;}"
   ".sec{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:12px;overflow:hidden;}"
   ".pad{padding:14px 16px;}"
   ".sec-h{font-size:.74rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px;}"
@@ -2041,33 +2092,53 @@ static const char* kCommonCss =
   "</style>";
 
 static const char* kTramBanner =
-  "<div class='tram-scene' aria-hidden='true'>"
-  "<svg viewBox='0 0 420 56' fill='none' xmlns='http://www.w3.org/2000/svg'>"
-  "<line x1='0' y1='6' x2='420' y2='6' stroke='#2b303b' stroke-width='1.2'/>"
-  "<path d='M120 6 L132 14 L144 6 M132 14 L132 18' stroke='#666c7a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/>"
-  "<path d='M28 24 C28 19.5 31.5 17 36 17 H212 C218 17 224 21 226 27 L229 37 C229.6 39.2 228 41 225.8 41 H31 C29.3 41 28 39.7 28 38 Z' fill='#d92638'/>"
-  "<rect x='28' y='34' width='200' height='3.5' fill='#ece9e2' opacity='.92'/>"
-  "<rect x='36' y='21' width='22' height='10' rx='2' fill='#14171d'/>"
-  "<rect x='63' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
-  "<rect x='94' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
-  "<rect x='125' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
-  "<rect x='156' y='21' width='26' height='10' rx='2' fill='#14171d'/>"
-  "<path d='M187 21 H212 C216 21 219 23.5 220.5 27.5 L221.5 31 H187 Z' fill='#14171d'/>"
-  "<rect x='201' y='22.5' width='14' height='3.2' rx='1' fill='#ffb414'/>"
-  "<circle cx='226' cy='36.5' r='2.1' fill='#ffb414'/>"
-  "<path d='M229 35 L254 31 V42 L229 38 Z' fill='#ffb414' opacity='.13'/>"
-  "<circle cx='54' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
-  "<circle cx='80' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
-  "<circle cx='178' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
-  "<circle cx='204' cy='43' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
-  "<line x1='352' y1='17' x2='352' y2='47' stroke='#484e5c' stroke-width='2.2'/>"
-  "<rect x='338' y='16' width='28' height='13' rx='2.5' fill='#1f232c' stroke='#3a404d' stroke-width='1'/>"
-  "<rect x='342' y='20' width='12' height='2.2' rx='1' fill='#ffb414'/>"
-  "<rect x='342' y='24' width='19' height='2' rx='1' fill='#ffb414' opacity='.55'/>"
-  "<circle cx='376' cy='23' r='6.5' fill='#191c22' stroke='#ffb414' stroke-width='1.8'/>"
-  "<text x='376' y='26.2' text-anchor='middle' font-family='sans-serif' font-size='9' font-weight='700' fill='#ffb414'>H</text>"
-  "<line x1='0' y1='48' x2='420' y2='48' stroke='#303542' stroke-width='1.6'/>"
-  "<line x1='16' y1='51' x2='404' y2='51' stroke='#242832' stroke-width='1.2' stroke-dasharray='6 10'/>"
+  "<div class='tram-scene' id='tram-scene' onclick='ringBim()' title='Tippen f&uuml;r Bim-Bim!'>"
+  "<span class='bim-toast' id='bim-toast'>Bim-Bim!</span>"
+  "<svg viewBox='0 0 420 68' fill='none' xmlns='http://www.w3.org/2000/svg'>"
+  "<g id='sky-stars' opacity='0'>"
+  "<circle class='star' cx='32' cy='12' r='1' fill='#f2efe8'/>"
+  "<circle class='star' cx='92' cy='9' r='.9' fill='#f2efe8' style='animation-delay:1.1s'/>"
+  "<circle class='star' cx='168' cy='14' r='1.1' fill='#ffb414' style='animation-delay:.6s'/>"
+  "<circle class='star' cx='248' cy='10' r='.9' fill='#f2efe8' style='animation-delay:2s'/>"
+  "<circle class='star' cx='316' cy='13' r='1' fill='#f2efe8' style='animation-delay:1.5s'/>"
+  "<path d='M390 10 A6 6 0 1 0 398 18 A4.8 4.8 0 1 1 390 10 Z' fill='#ffb414' opacity='.75'/>"
+  "</g>"
+  "<g fill='#1d222d' stroke='#262c39' stroke-width='.7'>"
+  "<rect x='14' y='34' width='22' height='24'/><rect x='40' y='28' width='18' height='30'/>"
+  "<path d='M78 58 V30 L85 11 L92 30 V58 Z'/>"
+  "<rect x='100' y='36' width='26' height='22'/><rect x='254' y='34' width='20' height='24'/>"
+  "<circle cx='298' cy='32' r='14' fill='none' stroke='#252b38' stroke-width='1.5'/>"
+  "<line x1='298' y1='18' x2='298' y2='46' stroke='#232836' stroke-width='.8'/>"
+  "<line x1='284' y1='32' x2='312' y2='32' stroke='#232836' stroke-width='.8'/>"
+  "<path d='M288 58 L298 32 L308 58' fill='none' stroke='#252b38' stroke-width='1.4'/>"
+  "</g>"
+  "<line x1='0' y1='16' x2='420' y2='16' stroke='#2b303b' stroke-width='1.1'/>"
+  "<g class='bim-mover'>"
+  "<path d='M104 16 L116 24 L128 16 M116 24 L116 28' stroke='#737a8a' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/>"
+  "<path d='M12 34 C12 29.5 15.5 27 20 27 H196 C202 27 208 31 210 37 L213 47 C213.6 49.2 212 51 209.8 51 H15 C13.3 51 12 49.7 12 48 Z' fill='#d92638'/>"
+  "<rect x='12' y='44' width='200' height='3.5' fill='#ece9e2' opacity='.92'/>"
+  "<rect x='20' y='31' width='22' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='47' y='31' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='78' y='31' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='109' y='31' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<rect x='140' y='31' width='26' height='10' rx='2' fill='#14171d'/>"
+  "<path d='M171 31 H196 C200 31 203 33.5 204.5 37.5 L205.5 41 H171 Z' fill='#14171d'/>"
+  "<rect x='185' y='32.5' width='14' height='3.2' rx='1' fill='#ffb414'/>"
+  "<circle cx='210' cy='46.5' r='2.1' fill='#ffb414'/>"
+  "<path d='M213 45 L242 40 V53 L213 48 Z' fill='#ffb414' opacity='.16'/>"
+  "<circle cx='38' cy='53' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<circle cx='64' cy='53' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<circle cx='162' cy='53' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "<circle cx='188' cy='53' r='4.2' fill='#111317' stroke='#5d6370' stroke-width='1.8'/>"
+  "</g>"
+  "<line x1='352' y1='27' x2='352' y2='58' stroke='#484e5c' stroke-width='2.2'/>"
+  "<rect x='338' y='26' width='28' height='13' rx='2.5' fill='#161920' stroke='#3a404d' stroke-width='1'/>"
+  "<rect x='342' y='30' width='12' height='2.2' rx='1' fill='#ffb414'/>"
+  "<rect x='342' y='34' width='19' height='2' rx='1' fill='#ffb414' opacity='.55'/>"
+  "<circle cx='376' cy='33' r='6.5' fill='#191c22' stroke='#ffb414' stroke-width='1.8'/>"
+  "<text x='376' y='36.2' text-anchor='middle' font-family='sans-serif' font-size='9' font-weight='700' fill='#ffb414'>H</text>"
+  "<line x1='0' y1='59' x2='420' y2='59' stroke='#303542' stroke-width='1.6'/>"
+  "<line x1='16' y1='62' x2='404' y2='62' stroke='#242832' stroke-width='1.2' stroke-dasharray='6 10'/>"
   "</svg></div>";
 
 String BuildSettingsPage() {
@@ -2076,14 +2147,14 @@ String BuildSettingsPage() {
   String time_str = GetFormattedTime();
 
   String h;
-  h.reserve(10500);
+  h.reserve(13500);
   h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
        "<title>Wiener Linien</title>";
   h += kCommonCss;
   h += "</head><body>";
 
-  // Clean header with inline display toggle + Vienna tram graphic
+  // Clean header with inline display toggle + animated Vienna tram skyline scene
   h += "<header><div>"
        "<h1>Wiener Linien</h1>"
        "<div class='sub'><span id='st-host'>" + HtmlEscape(GetHostname()) + ".local</span>"
@@ -2094,6 +2165,9 @@ String BuildSettingsPage() {
        "<input type='checkbox' id='sw-disp'" + String(disp_on ? " checked" : "") + " onchange='toggleDisp(this.checked)'>"
        "<span></span></label></header>";
   h += kTramBanner;
+
+  // Live miniature replica of the amber LED monitor
+  h += "<div class='led-case' id='led-board'><div class='led-empty'>Lade Abfahrten...</div></div>";
 
   h += "<form method='POST' action='/save' id='cfg-form'>";
 
@@ -2374,22 +2448,73 @@ String BuildSettingsPage() {
        "   msg.textContent='Gespeichert.';"
        "   if(d.hostname)document.getElementById('st-host').textContent=d.hostname+'.local';"
        "   document.getElementById('pass').value='';"
-       "   refreshStatus();"
+       "   refreshStatus();setTimeout(refreshBoard,1800);"
        "   setTimeout(()=>{if(msg.textContent==='Gespeichert.')msg.textContent='';},3000);"
        "  }"
        " }catch(err){btn.disabled=false;btn.textContent='Speichern';msg.textContent='Fehler beim Speichern.';}"
        "});"
        "function resetWifi(){if(confirm('WLAN-Daten l\\u00f6schen und Setup-Modus starten?'))document.getElementById('wifi-reset-form').submit();}"
-       "async function toggleDisp(on){await fetch('/api/display?state='+(on?'on':'off'),{method:'POST'});refreshStatus();}"
+       "async function toggleDisp(on){await fetch('/api/display?state='+(on?'on':'off'),{method:'POST'});refreshStatus();refreshBoard();}"
        "function setBright(v){"
        " document.getElementById('br-val').textContent=v+'%';"
        " clearTimeout(brTimer);"
        " brTimer=setTimeout(()=>fetch('/api/brightness?v='+encodeURIComponent(v),{method:'POST'}),80);"
        "}"
+       "let bimAudio=null;"
+       "function ringBim(){"
+       " const t=document.getElementById('bim-toast');"
+       " if(t){t.classList.remove('pop');void t.offsetWidth;t.classList.add('pop');}"
+       " try{"
+       "  const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;"
+       "  if(!bimAudio)bimAudio=new AC();"
+       "  const now=bimAudio.currentTime;"
+       "  [0,0.22].forEach(dt=>{"
+       "   [988,1976,2960].forEach((f,k)=>{"
+       "    const o=bimAudio.createOscillator(),g=bimAudio.createGain();"
+       "    o.type='sine';o.frequency.value=f;"
+       "    g.gain.setValueAtTime(k===0?0.09:0.03,now+dt);"
+       "    g.gain.exponentialRampToValueAtTime(0.0005,now+dt+0.42);"
+       "    o.connect(g);g.connect(bimAudio.destination);"
+       "    o.start(now+dt);o.stop(now+dt+0.45);"
+       "   });"
+       "  });"
+       " }catch(e){}"
+       "}"
+       "function updateSky(timeStr){"
+       " const sc=document.getElementById('tram-scene'),st=document.getElementById('sky-stars');"
+       " if(!sc)return;"
+       " const hr=timeStr?parseInt(timeStr.split(':')[0],10):new Date().getHours();"
+       " sc.classList.remove('sky-sunset','sky-night');"
+       " if(hr>=20||hr<6){sc.classList.add('sky-night');if(st)st.setAttribute('opacity','1');}"
+       " else if(hr>=16||hr===6){sc.classList.add('sky-sunset');if(st)st.setAttribute('opacity','0.35');}"
+       " else{if(st)st.setAttribute('opacity','0');}"
+       "}"
+       "function escH(s){return(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}"
+       "async function refreshBoard(){"
+       " const box=document.getElementById('led-board');if(!box)return;"
+       " try{"
+       "  const r=await fetch('/api/departures');const d=await r.json();"
+       "  if(d.color)box.style.setProperty('--amber',d.color);"
+       "  if(!d.display_on&&d.in_night){box.innerHTML='<div class=\"led-empty\">Nachtmodus &middot; Display schl\\u00e4ft</div>';return;}"
+       "  if(!d.rows||!d.rows.length){box.innerHTML='<div class=\"led-empty\">'+escH(d.status||'Keine Abfahrten')+'</div>';return;}"
+       "  let html='';"
+       "  d.rows.forEach(rw=>{"
+       "   const u=/^U\\d$/i.test(rw.line||'');"
+       "   const lhtml=u?'<span class=\"led-ub\">'+escH(rw.line.toUpperCase())+'</span>':escH(rw.line);"
+       "   const dest=escH(rw.towards||'').replace(/\\[U\\]/g,'<span class=\"led-u\">U</span>');"
+       "   const p=(rw.cd&&rw.cd.length)?(rw.cd[0]<=0?'*':String(rw.cd[0])):'--';"
+       "   const s=(rw.cd&&rw.cd.length>1)?String(rw.cd[1]):'';"
+       "   html+='<div class=\"led-row\"><div class=\"led-line\">'+lhtml+'</div><div class=\"led-mid\"><div class=\"led-dest\">'+dest+'</div>';"
+       "   if(rw.info)html+='<div class=\"led-info\"><span class=\"led-i\">i</span>'+escH(rw.info)+'</div>';"
+       "   html+='</div><div class=\"led-cds\"><span class=\"led-p\">'+p+'</span><span class=\"led-s\">'+s+'</span></div></div>';"
+       "  });"
+       "  box.innerHTML=html;"
+       " }catch(e){}"
+       "}"
        "async function refreshStatus(){"
        " try{const r=await fetch('/api/status');const d=await r.json();"
        "  document.getElementById('sw-disp').checked=!!d.display_on;"
-       "  if(d.time)document.getElementById('st-time').innerHTML=' &middot; '+d.time;"
+       "  if(d.time){document.getElementById('st-time').innerHTML=' &middot; '+d.time;updateSky(d.time);}"
        "  document.getElementById('st-mode').innerHTML=(d.in_night&&!d.display_on)?' &middot; Nachtmodus':'';"
        " }catch(e){}"
        "}"
@@ -2411,7 +2536,7 @@ String BuildSettingsPage() {
        " }catch(e){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Scan fehlgeschlagen.</div>';}"
        " btn.disabled=false;btn.textContent='Erneut suchen';"
        "}"
-       "loadStops();refreshStatus();setInterval(refreshStatus,5000);"
+       "updateSky();loadStops();refreshStatus();refreshBoard();setInterval(refreshStatus,5000);setInterval(refreshBoard,10000);"
        "</script></body></html>";
   return h;
 }
@@ -2649,6 +2774,7 @@ static String BuildApSetupPage() {
        "</form>"
        "<script>"
        "let stopsDb=null,stopsMap=new Map(),selectedRbls=[];"
+       "function ringBim(){const t=document.getElementById('bim-toast');if(t){t.classList.remove('pop');void t.offsetWidth;t.classList.add('pop');}}"
        "const EYE_SHOW='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';"
        "const EYE_HIDE='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94\"/><path d=\"M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.49\"/><line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';"
        "document.querySelectorAll('.pw-eye').forEach(b=>b.innerHTML=EYE_SHOW);"
@@ -2766,6 +2892,16 @@ void StartSettingsServer() {
     settingsServer.sendHeader("Content-Encoding", "gzip");
     settingsServer.sendHeader("Cache-Control", "public, max-age=3600");
     settingsServer.send_P(200, "application/json", (const char*)kStopsJsonGz, kStopsJsonGzLen);
+  });
+
+  // Live departures JSON (mirrors what's currently on the TFT, zero extra API calls)
+  settingsServer.on("/api/departures", HTTP_GET, []() {
+    String out = "{\"rows\":[]}";
+    if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+      if (pTraficManager) out = pTraficManager->toDeparturesJson();
+      xSemaphoreGive(dataMutex);
+    }
+    settingsServer.send(200, "application/json", out);
   });
 
   // Live status JSON
