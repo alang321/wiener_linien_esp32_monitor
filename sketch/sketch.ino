@@ -110,6 +110,7 @@ uint16_t g_text_color = 0xFF8B;
 // Live display / night-mode / status state
 volatile bool g_manual_off = false;
 volatile unsigned long g_night_wake_until_ms = 0;
+volatile unsigned long g_last_touch_lab_ms = 0;
 volatile uint8_t g_live_brightness = 80;
 volatile bool g_manual_bright_override = false;
 volatile bool g_display_is_asleep = false;
@@ -539,6 +540,66 @@ static bool SplitLinePrefixSuffix(const String& line, String& out_main, String& 
 }
 
 
+// Precomputed UTF-8 character x-offsets so long scrolling strings only render the
+// ~15-20 characters currently visible on screen (eliminates TFT_eSPI off-screen lag!).
+struct ScrollIndex {
+  String text;
+  std::vector<uint16_t> byte_off;
+  std::vector<int16_t> x_off;
+  int total_w = 0;
+
+  void clear() {
+    text = "";
+    byte_off.clear();
+    x_off.clear();
+    total_w = 0;
+  }
+
+  void ensure(TFT_eSprite& sp, const String& s) {
+    if (text == s && !byte_off.empty()) return;
+    text = s;
+    byte_off.clear();
+    x_off.clear();
+    const char* p = s.c_str();
+    size_t len = s.length();
+    size_t pos = 0;
+    int cx = 0;
+    int space_w = max(1, (int)sp.textWidth(" "));
+    while (pos < len) {
+      byte_off.push_back((uint16_t)pos);
+      x_off.push_back((int16_t)cx);
+      size_t clen = 1;
+      unsigned char c = (unsigned char)p[pos];
+      if ((c & 0xE0) == 0xC0) clen = 2;
+      else if ((c & 0xF0) == 0xE0) clen = 3;
+      else if ((c & 0xF8) == 0xF0) clen = 4;
+      if (pos + clen > len) clen = len - pos;
+      String ch = s.substring(pos, pos + clen);
+      int adv = (ch == " ") ? space_w : max(1, (int)sp.textWidth(ch + " ") - space_w);
+      cx += adv;
+      pos += clen;
+    }
+    byte_off.push_back((uint16_t)len);
+    x_off.push_back((int16_t)cx);
+    total_w = cx;
+  }
+
+  void drawClipped(TFT_eSprite& sp, int scroll_x, int y, int clip_left, int clip_right) const {
+    int n = (int)byte_off.size() - 1;
+    if (n <= 0) return;
+    int i0 = 0;
+    while (i0 < n && (scroll_x + x_off[i0 + 1]) <= clip_left) i0++;
+    if (i0 >= n) return;
+    if (i0 > 0) i0--;  // 1-char left guard so bearing never clips
+    int i1 = i0;
+    while (i1 < n && (scroll_x + x_off[i1]) < clip_right) i1++;
+    if (i1 <= i0) return;
+    String vis = text.substring(byte_off[i0], byte_off[i1]);
+    sp.drawString(vis, scroll_x + x_off[i0], y);
+  }
+};
+
+
 /**
  * @brief Authentic monochrome Vienna tram/bus LED display renderer (320x170).
  *        Uses anti-aliased tall condensed smooth fonts (ÄÖÜäöüß + Vienna [U] cube),
@@ -571,8 +632,8 @@ public:
     last_right_drawn.resize(this->cnt_rows, "");
     last_mid_drawn.resize(this->cnt_rows, "");
     last_dest_drawn.resize(this->cnt_rows, "");
-    last_tick_str.resize(this->cnt_rows, "");
-    last_tick_w.resize(this->cnt_rows, 0);
+    dest_scroll_idx.resize(this->cnt_rows);
+    tick_scroll_idx.resize(this->cnt_rows);
     sp_tick.setTextWrap(false, false);
     sp_tick.loadFont(GetTickerFont());
     ticker_font_h = sp_tick.fontHeight();
@@ -600,8 +661,8 @@ public:
       last_right_drawn[i] = "";
       last_mid_drawn[i] = "";
       last_dest_drawn[i] = "";
-      last_tick_str[i] = "";
-      last_tick_w[i] = 0;
+      dest_scroll_idx[i].clear();
+      tick_scroll_idx[i].clear();
     }
     FullResetScroll();
   }
@@ -691,9 +752,20 @@ public:
     return GetMinTextSprite_px() >= sp_mid.textWidth(str);
   }
 
-  // Preserves real German ÄÖÜäöüß and replaces standalone "U" transfer markers with
-  // the monochrome Vienna U-Bahn cube glyph (WL_UBAHN_UTF8).
+  // Preserves real German ÄÖÜäöüß, normalizes line breaks / quotes, and replaces standalone
+  // "U" transfer markers with the monochrome Vienna U-Bahn cube glyph (WL_UBAHN_UTF8).
   static String FormatViennaText(String input) {
+    input.replace("\r\n", " ");
+    input.replace("\r", " ");
+    input.replace("\n", " ");
+    input.replace("\t", " ");
+    input.replace("„", "\"");
+    input.replace("“", "\"");
+    input.replace("”", "\"");
+    input.replace("’", "'");
+    input.replace("‘", "'");
+    while (input.indexOf("  ") >= 0) input.replace("  ", " ");
+    input.trim();
     input.replace(" U,", " " WL_UBAHN_UTF8 ",");
     input.replace(" U ", " " WL_UBAHN_UTF8 " ");
     input.replace(", U ", ", " WL_UBAHN_UTF8 " ");
@@ -924,7 +996,12 @@ private:
     String static_key = String(px_width) + "|";
     for (size_t i = 0; i < visible_lines.size(); ++i) {
       static_key += visible_lines[i] + "\n";
-      if (sp_mid.textWidth(visible_lines[i]) > px_width) any_scroll = true;
+      if (i == 0) {
+        dest_scroll_idx[idx_row].ensure(sp_mid, visible_lines[0]);
+        if (dest_scroll_idx[idx_row].total_w > px_width) any_scroll = true;
+      } else if (sp_mid.textWidth(visible_lines[i]) > px_width) {
+        any_scroll = true;
+      }
     }
     if (!ticker_txt.isEmpty()) {
       static_key += "T:" + ticker_txt;
@@ -950,7 +1027,8 @@ private:
       // Top strip: destination (only redraw when scrolling or text/width changed)
       int top_h = max(1, y_tick);
       String dest_str = visible_lines.empty() ? "" : visible_lines[0];
-      int dest_w = dest_str.isEmpty() ? 0 : sp_mid.textWidth(dest_str);
+      dest_scroll_idx[idx_row].ensure(sp_mid, dest_str);
+      int dest_w = dest_scroll_idx[idx_row].total_w;
       bool dest_scrolls = (dest_w > px_width);
       String dest_key = String(px_width) + "|" + String(top_h) + "|" + dest_str;
       if (dest_scrolls || last_dest_drawn[idx_row] != dest_key) {
@@ -968,15 +1046,16 @@ private:
           if (dest_scrolls) {
             if (vec_scroll_cord[0] < (dest_w * -1)) vec_scroll_cord[0] = px_width;
             vec_scroll_cord[0] -= global_settings.px_scrool_per_frame;
+            dest_scroll_idx[idx_row].drawClipped(sp_mid, vec_scroll_cord[0], y_dest, 0, px_width);
           } else {
             vec_scroll_cord[0] = 0;
+            sp_mid.drawString(dest_str, 0, y_dest);
           }
-          sp_mid.drawString(dest_str, vec_scroll_cord[0], y_dest);
         }
         sp_mid.pushSprite(x_cord, row_y);
       }
 
-      // Bottom strip: disruption ticker with pinned (i) icon + full-brightness text
+      // Bottom strip: disruption ticker with pinned (i) icon + clipped fast rendering
       int tick_h = max(1, slot_h - y_tick);
       if (sp_tick_w != px_width || sp_tick_h != tick_h) {
         sp_tick.deleteSprite();
@@ -985,13 +1064,10 @@ private:
         sp_tick_w = px_width;
         sp_tick_h = tick_h;
       }
-      if (last_tick_str[idx_row] != ticker_txt) {
-        last_tick_str[idx_row] = ticker_txt;
-        last_tick_w[idx_row] = sp_tick.textWidth(ticker_txt);
-      }
+      tick_scroll_idx[idx_row].ensure(sp_tick, ticker_txt);
       const int icon_area = 18;
       int avail_w = max(10, px_width - icon_area);
-      int tick_w = last_tick_w[idx_row];
+      int tick_w = tick_scroll_idx[idx_row].total_w;
       if (tick_w > avail_w) {
         if (vec_ticker_x[idx_row] < icon_area - tick_w) vec_ticker_x[idx_row] = px_width;
         vec_ticker_x[idx_row] -= global_settings.px_scrool_per_frame;
@@ -1000,7 +1076,7 @@ private:
       }
       sp_tick.fillSprite(TFT_BG);
       sp_tick.setTextColor(TFT_TEXT, TFT_BG);
-      sp_tick.drawString(ticker_txt, vec_ticker_x[idx_row], 0);
+      tick_scroll_idx[idx_row].drawClipped(sp_tick, vec_ticker_x[idx_row], 0, icon_area, px_width);
       // Mask left edge and draw crisp stationary (i) info icon
       sp_tick.fillRect(0, 0, icon_area, tick_h, TFT_BG);
       int iy = max(0, min(tick_h - 14, 3));
@@ -1028,7 +1104,9 @@ private:
     int active_cnt = (int)visible_lines.size();
     for (int i = 0; i < active_cnt; ++i) {
       int dy = CalculateLineDistance_px(slot_h, px_margin_lines, mid_font_h, active_cnt, i);
-      int px_full_string = sp_mid.textWidth(visible_lines[i]);
+      int px_full_string = (i == 0)
+                             ? (dest_scroll_idx[idx_row].ensure(sp_mid, visible_lines[0]), dest_scroll_idx[idx_row].total_w)
+                             : (int)sp_mid.textWidth(visible_lines[i]);
 
       if (vec_scroll_cord[i] < (px_full_string * -1)) {
         vec_scroll_cord[i] = px_width;
@@ -1045,7 +1123,11 @@ private:
         is_init_cords[i] = false;
       }
 
-      sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+      if (i == 0 && px_full_string > px_width) {
+        dest_scroll_idx[idx_row].drawClipped(sp_mid, vec_scroll_cord[0], dy, 0, px_width);
+      } else {
+        sp_mid.drawString(visible_lines[i], vec_scroll_cord[i], dy);
+      }
     }
 
     sp_mid.pushSprite(x_cord, row_y);
@@ -1140,8 +1222,8 @@ private:
   std::vector<String> last_right_drawn;
   std::vector<String> last_mid_drawn;
   std::vector<String> last_dest_drawn;
-  std::vector<String> last_tick_str;
-  std::vector<int> last_tick_w;
+  std::vector<ScrollIndex> dest_scroll_idx;
+  std::vector<ScrollIndex> tick_scroll_idx;
   String last_layout_sig;
   bool lines_dirty;
   int px_min_text_sprite;
@@ -2745,6 +2827,7 @@ void StartSettingsServer() {
 
   // Live Touch Lab diagnostics JSON
   settingsServer.on("/api/touch", HTTP_GET, []() {
+    g_last_touch_lab_ms = millis();
     StaticJsonDocument<1536> doc;
     if (xSemaphoreTake(touchMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
       doc["has_cst816s"] = g_touch.has_cst816s;
@@ -3448,7 +3531,14 @@ void TouchTask(void* pvParameters) {
       latched = false;
     }
 
-    // 4. Sample all 7 free ESP32-S3 touch pins (on S3, values INCREASE on touch)
+    // 4. Sample touch pins ONLY when capacitive touch is enabled or Touch Lab is actively open
+    //    (avoids 30ms touchRead() stalls when touch is off!)
+    bool touch_lab_open = (g_last_touch_lab_ms != 0 && (now - g_last_touch_lab_ms < 10000UL));
+    if (mode == "off" && !touch_lab_open) {
+      vTaskDelay(pdMS_TO_TICKS(100));
+      continue;
+    }
+
     uint32_t cur_raw[kTouchPinCount];
     int32_t cur_delta[kTouchPinCount];
     int32_t combined_delta = 0;
@@ -3651,12 +3741,12 @@ void setup() {
   dataMutex = xSemaphoreCreateMutex();
   touchMutex = xSemaphoreCreateMutex();
 
-  // Start always-on LAN settings server + Touch Lab + Web OTA
+  // Start always-on LAN settings server + Touch Lab + Web OTA on Core 0
   StartSettingsServer();
-  xTaskCreate(WebServerTask, "WebServerTask", 8192, NULL, 1, NULL);
+  xTaskCreatePinnedToCore(WebServerTask, "WebServerTask", 8192, NULL, 1, NULL, 0);
 
-  // Start capacitive touch + CST816S + KEY button task
-  xTaskCreate(TouchTask, "TouchTask", 4096, NULL, 1, NULL);
+  // Start capacitive touch + CST816S + KEY button task on Core 0
+  xTaskCreatePinnedToCore(TouchTask, "TouchTask", 4096, NULL, 1, NULL, 0);
 
   // Show <hostname>.local & IP for 8s on power-on boot (or indefinitely if unconfigured)
   esp_reset_reason_t reason = esp_reset_reason();
@@ -3668,9 +3758,9 @@ void setup() {
                         global_settings.cnt_screen_lines_per_rows,
                         global_settings.GetConfig().UseSmoothFont());
 
-  // Start data fetching and display rendering tasks
-  xTaskCreate(UpdateDataTask, "UpdateDataTask", 16384, NULL, 2, NULL);
-  xTaskCreate(ScreenUpdateTask, "ScreenUpdateTask", 16384, NULL, 1, NULL);
+  // Pin network fetching to Core 0 and high-priority smooth rendering to dedicated Core 1
+  xTaskCreatePinnedToCore(UpdateDataTask, "UpdateDataTask", 16384, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(ScreenUpdateTask, "ScreenUpdateTask", 16384, NULL, 3, NULL, 1);
 }
 
 void loop() {
