@@ -129,7 +129,8 @@ struct WeatherState {
   int temp_c = 0;
   int min_c = 0;
   int max_c = 0;
-  int rain_pct = 0;
+  int rain_6h = 0;
+  int rain_day = 0;
   int wmo_code = 0;
 };
 WeatherState g_weather;
@@ -791,7 +792,7 @@ public:
   void DrawWeatherBar(const WeatherState& w) {
     if (!show_weather || !w.valid) return;
     String key = String(w.temp_c) + "|" + String(w.min_c) + "|" + String(w.max_c)
-                 + "|" + String(w.rain_pct) + "|" + String(w.wmo_code);
+                 + "|" + String(w.rain_6h) + "|" + String(w.rain_day) + "|" + String(w.wmo_code);
     if (last_weather_drawn == key) return;
     last_weather_drawn = key;
 
@@ -837,7 +838,9 @@ public:
 
     String cur_s = String(w.temp_c) + "°";
     String rng_s = String(w.min_c) + "°/" + String(w.max_c) + "°";
-    String rain_s = "Regen " + String(w.rain_pct) + "%";
+    String rain_s = (w.rain_day > w.rain_6h)
+                      ? ("Regen " + String(w.rain_6h) + "% (" + String(w.rain_day) + "%)")
+                      : ("Regen " + String(w.rain_6h) + "%");
 
     int cur_x = ix0 + 23;
     sp.setTextColor(TFT_TEXT, TFT_BG);
@@ -2018,16 +2021,26 @@ bool FetchViennaWeather(WeatherState& out) {
   http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
   http.begin("https://api.open-meteo.com/v1/forecast?latitude=48.2082&longitude=16.3738"
              "&current=temperature_2m,weather_code"
+             "&hourly=precipitation_probability"
              "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
-             "&timezone=Europe%2FVienna&forecast_days=1");
+             "&timezone=Europe%2FVienna&forecast_days=2");
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     http.end();
     return false;
   }
 
-  StaticJsonDocument<1024> doc;
-  DeserializationError err = deserializeJson(doc, http.getStream());
+  StaticJsonDocument<384> filter;
+  filter["current"]["time"] = true;
+  filter["current"]["temperature_2m"] = true;
+  filter["current"]["weather_code"] = true;
+  filter["daily"]["temperature_2m_min"] = true;
+  filter["daily"]["temperature_2m_max"] = true;
+  filter["daily"]["precipitation_probability_max"] = true;
+  filter["hourly"]["precipitation_probability"] = true;
+
+  PsramJsonDocument doc(4096);
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
   if (err) return false;
 
@@ -2039,7 +2052,29 @@ bool FetchViennaWeather(WeatherState& out) {
   out.wmo_code = cur["weather_code"] | 0;
   out.min_c = (int)lroundf(daily["temperature_2m_min"][0] | 0.0f);
   out.max_c = (int)lroundf(daily["temperature_2m_max"][0] | 0.0f);
-  out.rain_pct = constrain((int)(daily["precipitation_probability_max"][0] | 0), 0, 100);
+
+  int fallback_rain = constrain((int)(daily["precipitation_probability_max"][0] | 0), 0, 100);
+  int rain_6h = fallback_rain;
+  int rain_day = fallback_rain;
+
+  JsonArray h_prob = doc["hourly"]["precipitation_probability"];
+  String cur_t = cur["time"] | "";
+  int cur_h = (cur_t.length() >= 13) ? cur_t.substring(11, 13).toInt() : -1;
+  if (cur_h >= 0 && cur_h < 24 && (int)h_prob.size() >= 24) {
+    rain_6h = 0;
+    rain_day = 0;
+    int end_6h = min((int)h_prob.size(), cur_h + 6);
+    for (int i = cur_h; i < end_6h; ++i) {
+      int p = constrain((int)(h_prob[i] | 0), 0, 100);
+      if (p > rain_6h) rain_6h = p;
+    }
+    for (int i = cur_h; i < 24; ++i) {
+      int p = constrain((int)(h_prob[i] | 0), 0, 100);
+      if (p > rain_day) rain_day = p;
+    }
+  }
+  out.rain_6h = rain_6h;
+  out.rain_day = rain_day;
   out.valid = true;
   return true;
 }
@@ -4024,8 +4059,8 @@ void UpdateDataTask(void* pvParameters) {
           g_weather = ws;
           xSemaphoreGive(dataMutex);
         }
-        Serial.printf("Vienna weather: %dC (%d/%dC), rain %d%%, wmo %d\n",
-                      ws.temp_c, ws.min_c, ws.max_c, ws.rain_pct, ws.wmo_code);
+        Serial.printf("Vienna weather: %dC (%d/%dC), rain 6h %d%% / day %d%%, wmo %d\n",
+                      ws.temp_c, ws.min_c, ws.max_c, ws.rain_6h, ws.rain_day, ws.wmo_code);
       }
       esp_task_wdt_reset();
     }
