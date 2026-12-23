@@ -879,11 +879,11 @@ public:
     sp.drawString(rng_s, cur_x + cur_w + 6, ty);
     int left_end = cur_x + cur_w + 6 + sp.textWidth(rng_s);
 
-    // Right side: native 13x13 scalloped umbrella icon + legible 5x7 baseline-aligned 6h / 24h rain percentages
-    static const char* kUmb[13] = {
-      "......#......", "....#####....", "..#########..", ".###########.", "#############",
-      "###..###..###", "......#......", "......#......", "......#......", "......#......",
-      "....#.#......", ".....##......", "............."
+    // Right side: native 15x15 classic 3-arch umbrella icon + legible 5x7 baseline-aligned 6h / 24h rain percentages
+    static const char* kUmb[15] = {
+      ".......#.......", ".....#####.....", "...#########...", "..###########..", ".#############.",
+      "###############", "####.#####.####", "##.....#.....##", ".......#.......", ".......#.......",
+      ".......#.......", ".......#.......", "....#..#.......", "....#..#.......", ".....##........"
     };
     auto drawMed = [&](const char* txt, int mx, int my, uint16_t col) {
       static const char* kM6[7] = { ".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###." };
@@ -913,7 +913,7 @@ public:
     int w24 = sp.textWidth(s24);
     const int mw6 = 10;   // "6h" (5 + 1 + 4)
     const int mw24 = 16;  // "24h" (5 + 1 + 5 + 1 + 4)
-    int total_r = 13 + 4 + mw6 + 2 + w6 + 7 + mw24 + 2 + w24;
+    int total_r = 15 + 4 + mw6 + 2 + w6 + 7 + mw24 + 2 + w24;
     if (tft.width() - px_margin - total_r < left_end + 6) {
       // Extreme wide temps (e.g. -12° -15/-8° + 100%): omit first % to guarantee clean gap
       s6 = String(w.rain_6h);
@@ -924,14 +924,14 @@ public:
     int m24_x = x24 - 2 - mw24;
     int x6 = m24_x - 7 - w6;
     int m6_x = x6 - 2 - mw6;
-    int umb_x = m6_x - 17;
-    int umb_y = max(0, (bar_h - 12) / 2);
+    int umb_x = m6_x - 19;
+    int umb_y = max(0, (bar_h - 15) / 2);
     int med_y = max(0, ty + asc - 7);
 
-    for (int r = 0; r < 13; ++r) {
-      for (int c = 0; c < 13; ++c) {
+    for (int r = 0; r < 15; ++r) {
+      for (int c = 0; c < 15; ++c) {
         if (kUmb[r][c] == '#') {
-          sp.drawPixel(umb_x + c, umb_y + r, dim_c);
+          sp.drawPixel(umb_x + c, umb_y + r, TFT_TEXT);
         }
       }
     }
