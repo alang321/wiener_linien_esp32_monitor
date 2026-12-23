@@ -849,16 +849,12 @@ public:
     else if (w.wmo_code >= 95) icon = kStorm;
     else if (w.wmo_code >= 51) icon = kRain;
 
-    uint16_t dim_c = DimColor565(TFT_TEXT, 78);
-    uint16_t lbl_c = DimColor565(TFT_TEXT, 72);
-
     const int ix0 = px_margin;
     const int iy0 = max(0, (bar_h - 15) / 2);
     for (int r = 0; r < 15; ++r) {
       for (int c = 0; c < 18; ++c) {
         char ch = icon[r][c];
-        if (ch == '#') sp.drawPixel(ix0 + c, iy0 + r, TFT_TEXT);
-        else if (ch == '+') sp.drawPixel(ix0 + c, iy0 + r, dim_c);
+        if (ch == '#' || ch == '+') sp.drawPixel(ix0 + c, iy0 + r, TFT_TEXT);
       }
     }
 
@@ -875,28 +871,27 @@ public:
     sp.drawString(cur_s, cur_x, ty);
     int cur_w = sp.textWidth(cur_s);
 
-    sp.setTextColor(dim_c, TFT_BG);
     sp.drawString(rng_s, cur_x + cur_w + 6, ty);
     int left_end = cur_x + cur_w + 6 + sp.textWidth(rng_s);
 
-    // Right side: native 15x15 classic 3-arch umbrella icon + legible 5x7 baseline-aligned 6h / 24h rain percentages
+    // Right side: native 15x15 classic 3-arch umbrella icon + uniform-brightness 5x7 6h / 12h rain percentages
     static const char* kUmb[15] = {
       ".......#.......", ".....#####.....", "...#########...", "..###########..", ".#############.",
       "###############", "####.#####.####", "##.....#.....##", ".......#.......", ".......#.......",
       ".......#.......", ".......#.......", "....#..#.......", "....#..#.......", ".....##........"
     };
     auto drawMed = [&](const char* txt, int mx, int my, uint16_t col) {
-      static const char* kM6[7] = { ".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###." };
+      static const char* kM1[7] = { ".#.", "##.", ".#.", ".#.", ".#.", ".#.", "###" };
       static const char* kM2[7] = { ".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####" };
-      static const char* kM4[7] = { "...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#." };
+      static const char* kM6[7] = { ".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###." };
       static const char* kMh[7] = { "#...", "#...", "###.", "#..#", "#..#", "#..#", "#..#" };
       int cx = mx;
       for (const char* p = txt; *p; ++p) {
         const char** g = nullptr;
         int gw = 5;
-        if (*p == '6') g = kM6;
+        if (*p == '1') { g = kM1; gw = 3; }
         else if (*p == '2') g = kM2;
-        else if (*p == '4') g = kM4;
+        else if (*p == '6') g = kM6;
         else if (*p == 'h') { g = kMh; gw = 4; }
         if (g) {
           for (int r = 0; r < 7; ++r)
@@ -908,21 +903,21 @@ public:
     };
 
     String s6 = String(w.rain_6h) + "%";
-    String s24 = String(w.rain_day) + "%";
+    String s12 = String(w.rain_day) + "%";
     int w6 = sp.textWidth(s6);
-    int w24 = sp.textWidth(s24);
+    int w12 = sp.textWidth(s12);
     const int mw6 = 10;   // "6h" (5 + 1 + 4)
-    const int mw24 = 16;  // "24h" (5 + 1 + 5 + 1 + 4)
-    int total_r = 15 + 4 + mw6 + 2 + w6 + 7 + mw24 + 2 + w24;
+    const int mw12 = 14;  // "12h" (3 + 1 + 5 + 1 + 4)
+    int total_r = 15 + 4 + mw6 + 2 + w6 + 7 + mw12 + 2 + w12;
     if (tft.width() - px_margin - total_r < left_end + 6) {
       // Extreme wide temps (e.g. -12° -15/-8° + 100%): omit first % to guarantee clean gap
       s6 = String(w.rain_6h);
       w6 = sp.textWidth(s6);
     }
 
-    int x24 = tft.width() - px_margin - w24;
-    int m24_x = x24 - 2 - mw24;
-    int x6 = m24_x - 7 - w6;
+    int x12 = tft.width() - px_margin - w12;
+    int m12_x = x12 - 2 - mw12;
+    int x6 = m12_x - 7 - w6;
     int m6_x = x6 - 2 - mw6;
     int umb_x = m6_x - 19;
     int umb_y = max(0, (bar_h - 15) / 2);
@@ -935,13 +930,12 @@ public:
         }
       }
     }
-    drawMed("6h", m6_x, med_y, lbl_c);
+    drawMed("6h", m6_x, med_y, TFT_TEXT);
     sp.setTextColor(TFT_TEXT, TFT_BG);
     sp.drawString(s6, x6, ty);
 
-    drawMed("24h", m24_x, med_y, lbl_c);
-    sp.setTextColor(dim_c, TFT_BG);
-    sp.drawString(s24, x24, ty);
+    drawMed("12h", m12_x, med_y, TFT_TEXT);
+    sp.drawString(s12, x12, ty);
     sp.unloadFont();
 
     MirrorPushSprite(sp, 0, bar_y);
@@ -2158,8 +2152,8 @@ bool FetchViennaWeather(WeatherState& out) {
       int p = constrain((int)(h_prob[i] | 0), 0, 100);
       if (p > rain_6h) rain_6h = p;
     }
-    int end_24h = min((int)h_prob.size(), cur_h + 24);
-    for (int i = cur_h; i < end_24h; ++i) {
+    int end_12h = min((int)h_prob.size(), cur_h + 12);
+    for (int i = cur_h; i < end_12h; ++i) {
       int p = constrain((int)(h_prob[i] | 0), 0, 100);
       if (p > rain_day) rain_day = p;
     }
