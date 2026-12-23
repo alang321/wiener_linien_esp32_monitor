@@ -1698,11 +1698,49 @@ String BuildApiUrl(const String& rbl_csv) {
   return url;
 }
 
-std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
-  std::vector<DepartureItem> items;
-  if (json.isEmpty()) return items;
+struct PsramAllocator {
+  void* allocate(size_t size) {
+    void* p = ps_malloc(size);
+    return p ? p : malloc(size);
+  }
+  void deallocate(void* pointer) {
+    free(pointer);
+  }
+  void* reallocate(void* ptr, size_t new_size) {
+    void* p = ps_realloc(ptr, new_size);
+    return p ? p : realloc(ptr, new_size);
+  }
+};
+using PsramJsonDocument = BasicJsonDocument<PsramAllocator>;
 
-  // Use an ArduinoJson filter so even 4-6 combined stopId stops parse with minimal RAM
+std::vector<DepartureItem> FetchDepartures(const String& rbl_csv, int& out_http_code, bool& out_ok) {
+  std::vector<DepartureItem> items;
+  out_http_code = 0;
+  out_ok = false;
+  if (WiFi.status() != WL_CONNECTED) return items;
+
+  String url = BuildApiUrl(rbl_csv);
+  if (url.isEmpty()) return items;
+
+  HTTPClient http;
+  http.useHTTP10(true);  // Plain unchunked stream so ArduinoJson can parse directly without String copy
+  http.setConnectTimeout(8000);
+  http.setTimeout(10000);
+  http.setReuse(false);
+  http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
+  Serial.println(url);
+  http.begin(url);
+  int httpCode = http.GET();
+  out_http_code = httpCode;
+  Serial.print("HTTP status: ");
+  Serial.println(httpCode);
+
+  if (httpCode != HTTP_CODE_OK) {
+    http.end();
+    return items;
+  }
+
+  // Use an ArduinoJson filter + PSRAM allocator so zero internal DRAM is churned per poll
   StaticJsonDocument<896> filter;
   filter["data"]["trafficInfos"][0]["description"] = true;
   filter["data"]["trafficInfos"][0]["relatedLines"] = true;
@@ -1715,9 +1753,10 @@ std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
   filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["vehicle"]["name"] = true;
   filter["data"]["monitors"][0]["lines"][0]["departures"]["departure"][0]["vehicle"]["towards"] = true;
 
-  DynamicJsonDocument root(28672);
+  PsramJsonDocument root(32768);
   DeserializationError error = deserializeJson(
-    root, json, DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(64));
+    root, http.getStream(), DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(64));
+  http.end();
 
   if (error) {
     Serial.print("JSON parse error: ");
@@ -1725,6 +1764,7 @@ std::vector<DepartureItem> GetDeparturesFromJson(const String& json) {
     return items;
   }
 
+  out_ok = true;
   const JsonObject data = root["data"];
   const JsonArray traffic_infos = data["trafficInfos"];
   std::map<String, String> lines_to_description;
@@ -1814,34 +1854,6 @@ std::vector<DepartureItem> GetFilteredDepartures(const std::vector<DepartureItem
     }
   }
   return result;
-}
-
-String GetJson(const String& rbl_csv, int& out_http_code) {
-  out_http_code = 0;
-  if (WiFi.status() != WL_CONNECTED) return "";
-
-  String url = BuildApiUrl(rbl_csv);
-  if (url.isEmpty()) return "";
-
-  HTTPClient http;
-  http.setConnectTimeout(8000);
-  http.setTimeout(10000);
-  http.setReuse(false);
-  http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
-  Serial.println(url);
-  http.begin(url);
-  int httpCode = http.GET();
-  out_http_code = httpCode;
-  Serial.print("HTTP status: ");
-  Serial.println(httpCode);
-
-  if (httpCode == HTTP_CODE_OK) {
-    String payload = http.getString();
-    http.end();
-    return payload;
-  }
-  http.end();
-  return "";
 }
 
 
@@ -3061,6 +3073,8 @@ void StartSettingsServer() {
     doc["ip"] = WiFi.localIP().toString();
     doc["hostname"] = GetHostname();
     doc["heap"] = ESP.getFreeHeap();
+    doc["max_alloc"] = ESP.getMaxAllocHeap();
+    doc["psram_free"] = ESP.getFreePsram();
     doc["uptime_s"] = millis() / 1000;
 
     String state_txt = disp_on ? "An" : "Aus";
@@ -3159,14 +3173,25 @@ void StartSettingsServer() {
       xSemaphoreGive(touchMutex);
     }
     if (settingsServer.arg("save") == "1") {
-      global_settings.SetConfig(cfg);
+      if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        global_settings.SetConfig(cfg);
+        xSemaphoreGive(dataMutex);
+      } else {
+        global_settings.SetConfig(cfg);
+      }
     }
     settingsServer.send(200, "application/json", "{\"ok\":true}");
   });
 
   // Save settings live (reboots ONLY when Wi-Fi credentials actually changed)
   settingsServer.on("/save", HTTP_POST, []() {
-    Config old_config = global_settings.GetConfig();
+    Config old_config;
+    if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+      old_config = global_settings.GetConfig();
+      xSemaphoreGive(dataMutex);
+    } else {
+      old_config = global_settings.GetConfig();
+    }
     Config new_config = old_config;
     new_config.SetLinesRBL(settingsServer.arg("rbl"));
     new_config.SetLinesCount(settingsServer.arg("count"));
@@ -3187,9 +3212,14 @@ void StartSettingsServer() {
     if (settingsServer.hasArg("touch_threshold")) new_config.SetTouchThreshold(settingsServer.arg("touch_threshold").toInt());
     if (settingsServer.hasArg("touch_cycles")) new_config.SetTouchCycles(settingsServer.arg("touch_cycles").toInt());
 
-    global_settings.SetConfig(new_config);
+    // Apply live display, brightness, touch & mDNS changes under dataMutex to prevent cross-core races
+    if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+      global_settings.SetConfig(new_config);
+      xSemaphoreGive(dataMutex);
+    } else {
+      global_settings.SetConfig(new_config);
+    }
 
-    // Apply live display, brightness, touch & mDNS changes immediately
     g_text_color = HexToColor565(new_config.GetTextColorAsString());
     g_live_brightness = static_cast<uint8_t>(new_config.GetBrightness());
     g_manual_bright_override = false;
@@ -3349,6 +3379,7 @@ void WiFiManagerTask(bool force_portal) {
   }
 
   // Start clean unified AP setup portal (WIFI_AP_STA so /api/scan works live)
+  SetBacklightPercent(max((int)g_live_brightness, 40));
   String apSsid = StringDatabase::GetWiFissid();
   String apPass = StringDatabase::GetWiFiPassword();
 
@@ -3518,28 +3549,44 @@ void WebServerTask(void* pvParameters) {
 }
 
 void UpdateDataTask(void* pvParameters) {
+  esp_task_wdt_add(NULL);
   const int delay_planned_ms = global_settings.ms_task_delay_data_update;
   int consecutive_errors = 0;
   int consecutive_net_errors = 0;
   unsigned long last_sleep_wifi_check_ms = 0;
 
   while (true) {
+    esp_task_wdt_reset();
+
     if (g_ota_in_progress) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
 
     // Pause API polling while display is sleeping at night / manually off,
-    // but still keep Wi-Fi & mDNS alive if the router drops us overnight.
+    // keep Wi-Fi alive, and perform a silent daily refresh reboot after 20h+ uptime while asleep.
     if (g_display_is_asleep && !g_force_immediate_fetch) {
+      if (millis() > 20UL * 3600UL * 1000UL && IsInNightWindow()) {
+        Serial.println("Scheduled silent nightly refresh reboot...");
+        vTaskDelay(pdMS_TO_TICKS(200));
+        ESP.restart();
+      }
       if (WiFi.status() != WL_CONNECTED && (millis() - last_sleep_wifi_check_ms >= 60000UL)) {
         last_sleep_wifi_check_ms = millis();
         ReconnectSavedWifi(8000);
+        esp_task_wdt_reset();
       }
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
     g_force_immediate_fetch = false;
+
+    // Self-heal if internal DRAM ever becomes severely fragmented
+    if (ESP.getMaxAllocHeap() < 52000 && !g_ota_in_progress) {
+      Serial.printf("Low contiguous heap (%u B) -> silent soft reboot...\n", ESP.getMaxAllocHeap());
+      vTaskDelay(pdMS_TO_TICKS(200));
+      ESP.restart();
+    }
 
     unsigned long t_start = millis();
 
@@ -3552,21 +3599,31 @@ void UpdateDataTask(void* pvParameters) {
         pTraficManager->clearDepartures();
         xSemaphoreGive(dataMutex);
       }
-      if (!ReconnectSavedWifi(12000)) {
+      bool ok = ReconnectSavedWifi(12000);
+      esp_task_wdt_reset();
+      if (!ok) {
         vTaskDelay(pdMS_TO_TICKS(5000));
       }
       continue;
     }
 
-    const Config cfg = global_settings.GetConfig();
-    int httpCode = 0;
-    String payload = GetJson(cfg.GetLinesRblAsString(), httpCode);
+    String rbl_csv, filter_csv;
+    if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+      const Config& cfg = global_settings.GetConfig();
+      rbl_csv = cfg.GetLinesRblAsString();
+      filter_csv = cfg.GetLinesFilterAsString();
+      xSemaphoreGive(dataMutex);
+    }
 
-    if (httpCode == HTTP_CODE_OK && payload.length() > 0) {
+    int httpCode = 0;
+    bool parse_ok = false;
+    std::vector<DepartureItem> deps = FetchDepartures(rbl_csv, httpCode, parse_ok);
+    esp_task_wdt_reset();
+
+    if (httpCode == HTTP_CODE_OK && parse_ok) {
       consecutive_errors = 0;
       consecutive_net_errors = 0;
-      std::vector<DepartureItem> deps = GetDeparturesFromJson(payload);
-      deps = GetFilteredDepartures(deps, cfg.GetLinesFilterAsString());
+      deps = GetFilteredDepartures(deps, filter_csv);
 
       if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
         if (deps.empty()) {
@@ -3598,7 +3655,9 @@ void UpdateDataTask(void* pvParameters) {
 
       // Self-heal zombie Wi-Fi links automatically
       if (consecutive_net_errors == 2 || consecutive_net_errors == 4) {
-        if (ReconnectSavedWifi(12000)) {
+        bool ok = ReconnectSavedWifi(12000);
+        esp_task_wdt_reset();
+        if (ok) {
           continue;  // Retry API immediately on fresh Wi-Fi connection
         }
       } else if (consecutive_net_errors >= 6 && !g_ota_in_progress) {
@@ -3616,6 +3675,7 @@ void UpdateDataTask(void* pvParameters) {
 
     // Wait in small slices so waking from sleep or saving settings triggers instantly
     for (int waited = 0; waited < wait_ms; waited += 250) {
+      esp_task_wdt_reset();
       if (g_force_immediate_fetch || g_ota_in_progress) break;
       vTaskDelay(pdMS_TO_TICKS(250));
     }
@@ -3623,21 +3683,32 @@ void UpdateDataTask(void* pvParameters) {
 }
 
 void ScreenUpdateTask(void* pvParameters) {
+  esp_task_wdt_add(NULL);
   const int delay_ms = global_settings.ms_task_delay_screen_update;
-  float applied_bright = -1.0f;
+  float applied_bright = 0.0f;
   bool prev_in_night = false;
   TickType_t last_wake = xTaskGetTickCount();
 
   while (true) {
-    // Automatically clear manual overrides in the morning when night window ends
-    bool cur_in_night = IsInNightWindow();
-    if (prev_in_night && !cur_in_night) {
-      g_manual_off = false;
-      g_manual_bright_override = false;
-      g_night_wake_until_ms = 0;
-      g_force_immediate_fetch = true;
+    esp_task_wdt_reset();
+
+    bool cur_in_night = false;
+    float target_bright = 0.0f;
+    if (xSemaphoreTake(dataMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      cur_in_night = IsInNightWindow();
+      if (prev_in_night && !cur_in_night) {
+        g_manual_off = false;
+        g_manual_bright_override = false;
+        g_night_wake_until_ms = 0;
+        g_force_immediate_fetch = true;
+      }
+      prev_in_night = cur_in_night;
+      target_bright = ComputeTargetBrightnessFloat();
+      xSemaphoreGive(dataMutex);
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(delay_ms));
+      continue;
     }
-    prev_in_night = cur_in_night;
 
     if (g_ota_in_progress) {
       if (g_display_is_asleep) {
@@ -3658,8 +3729,6 @@ void ScreenUpdateTask(void* pvParameters) {
       last_wake = xTaskGetTickCount();
       continue;
     }
-
-    float target_bright = ComputeTargetBrightnessFloat();
 
     if (target_bright <= 0.05f) {
       if (!g_display_is_asleep) {
@@ -3944,11 +4013,13 @@ void ResetActionsTask(void* pvParameters) {
   const int soft_threshold = global_settings.sec_press_soft_resset_button;
 
   while (true) {
-    // Clear the 5-power-cycle counter after 8s of healthy operation
+    // Clear the 5-power-cycle counter after 8s of healthy operation (skip write if already 0)
     if (!g_boot_counter_cleared && millis() > 8000) {
       Preferences prefs;
       if (prefs.begin("wl_boot", false)) {
-        prefs.putUChar("cnt", 0);
+        if (prefs.getUChar("cnt", 0) != 0) {
+          prefs.putUChar("cnt", 0);
+        }
         prefs.end();
       }
       g_boot_counter_cleared = true;
@@ -4021,7 +4092,10 @@ void setup() {
   g_text_color = HexToColor565(cfg.GetTextColorAsString());
   g_live_brightness = static_cast<uint8_t>(cfg.GetBrightness());
 
-  // Initialize TFT & PWM backlight
+  esp_reset_reason_t boot_reason = esp_reset_reason();
+  bool silent_reboot = (boot_reason == ESP_RST_SW || boot_reason == ESP_RST_TASK_WDT || boot_reason == ESP_RST_WDT);
+
+  // Initialize TFT & PWM backlight (keep dark on silent self-heal reboots to avoid 3 AM flashes)
   tft.begin();
   // Bump ST7789 refresh rate to ~90 Hz (FRCTR2=0x05) so fast contiguous sprite pushes
   // avoid 55Hz/60Hz horizontal scanout tearing on the rotated 170x320 panel
@@ -4030,7 +4104,7 @@ void setup() {
   tft.setRotation(cfg.GetRotation());
   ledcSetup(BL_LEDC_CHANNEL, BL_LEDC_FREQ, BL_LEDC_RES);
   ledcAttachPin(PIN_TFT_BL, BL_LEDC_CHANNEL);
-  SetBacklightPercent(g_live_brightness);
+  SetBacklightPercent(silent_reboot ? 0 : g_live_brightness);
   tft.fillScreen(TFT_BG);
 
   // Check if user power-cycled 5 times quickly (buttonless Wi-Fi reset)
@@ -4039,7 +4113,7 @@ void setup() {
     ClearWifiCredentials();
   }
 
-  // Monitor reset button & clear boot counter after 12s
+  // Monitor reset button & clear boot counter after 8s
   xTaskCreate(ResetActionsTask, "ResetActionsTask", 4096, NULL, 1, NULL);
 
   // Connect to Wi-Fi or run captive portal
@@ -4052,7 +4126,13 @@ void setup() {
   }
 
   // Sync Vienna local time via NTP (automatic CET/CEST)
-  configTzTime(VIENNA_TZ, "pool.ntp.org", "time.nist.gov");
+  configTzTime(VIENNA_TZ, "at.pool.ntp.org", "pool.ntp.org", "time.cloudflare.com");
+  if (silent_reboot && cfg.GetNightEnabled()) {
+    // Wait briefly (dark) for NTP so Night Mode stays dark with zero flash on nightly reboots
+    for (int i = 0; i < 40 && time(nullptr) < 1600000000L; ++i) {
+      delay(100);
+    }
+  }
 
   // Create synchronization primitives
   dataMutex = xSemaphoreCreateMutex();
@@ -4073,14 +4153,19 @@ void setup() {
   xTaskCreatePinnedToCore(TouchTask, "TouchTask", 4096, NULL, 1, NULL, 0);
 
   // Show <hostname>.local & IP for 8s on power-on boot (or indefinitely if unconfigured)
-  esp_reset_reason_t reason = esp_reset_reason();
-  bool show_info = (reason != ESP_RST_SW) || global_settings.GetConfig().GetLinesRblAsString().isEmpty();
+  bool show_info = (!silent_reboot) || global_settings.GetConfig().GetLinesRblAsString().isEmpty();
+  if (show_info) {
+    SetBacklightPercent(max((int)g_live_brightness, 40));
+  }
   ShowStartupInfoScreen(show_info);
 
   pTraficManager = new TraficManager();
   p_screen = new Screen(global_settings.GetConfig().GetLinesCountAsInt(),
                         global_settings.cnt_screen_lines_per_rows,
                         global_settings.GetConfig().UseSmoothFont());
+
+  // Arm 90s hardware Task Watchdog (auto-reboots if TLS/Wi-Fi/render ever hangs)
+  esp_task_wdt_init(90, true);
 
   // Pin network fetching to Core 0 and high-priority smooth rendering to dedicated Core 1
   xTaskCreatePinnedToCore(UpdateDataTask, "UpdateDataTask", 16384, NULL, 2, NULL, 0);
