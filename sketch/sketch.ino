@@ -803,14 +803,42 @@ public:
     sp.setTextWrap(false, false);
     sp.fillSprite(TFT_BG);
 
-    // 9x7 monochrome LED pixel weather icon (rendered 18x14px @ block=2)
-    static const char* kSun[7]   = { "....#....", ".#..#..#.", "..#####..", "#.#####.#", "..#####..", ".#..#..#.", "....#...." };
-    static const char* kPart[7]  = { ".#..#....", "..###....", ".###..##.", "....#####", "...######", "..#######", "...#####." };
-    static const char* kCloud[7] = { ".........", "...###...", "..#####..", ".#######.", "#########", ".#######.", "........." };
-    static const char* kFog[7]   = { ".........", ".#######.", ".........", "#######..", ".........", "..#######", "........." };
-    static const char* kRain[7]  = { "...###...", ".#######.", "#########", ".#######.", ".........", "..#..#.#.", ".#..#..#." };
-    static const char* kSnow[7]  = { "...###...", ".#######.", "#########", ".#######.", ".........", ".#..#..#.", "...#..#.." };
-    static const char* kStorm[7] = { "...###...", ".#######.", "#########", ".#######.", "....##...", "...##....", "....#...." };
+    // Native 1x1-pixel hand-crafted weather icons (18x15px: '#' = full amber, '+' = softer amber)
+    static const char* kSun[15] = {
+      "........##........", "..#.....##.....#..", "...##........##...", "......######......", ".....########.....",
+      "....##########....", "##..##########..##", "##..##########..##", "....##########....", ".....########.....",
+      "......######......", "...##........##...", "..#.....##.....#..", "........##........", ".................."
+    };
+    static const char* kPart[15] = {
+      ".....#............", ".#...#...#........", "..#.###.#.........", "...#####..........", "##.#####..........",
+      "...###....####....", "..#.#....######...", ".#.....#########..", "......###########.", ".....#############",
+      "....##############", "....##############", ".....############.", "..................", ".................."
+    };
+    static const char* kCloud[15] = {
+      "..................", "..................", "........#####.....", ".......#######....", "...############...",
+      "..##############..", ".################.", "##################", "##################", "##################",
+      ".################.", "..##############..", "..................", "..................", ".................."
+    };
+    static const char* kFog[15] = {
+      "..................", "........#####.....", "...###########....", "..#############...", ".###############..",
+      "..#############...", "..................", ".+++++++..++++++..", "..................", "...++++++..++++++.",
+      "..................", ".++++++..+++++++..", "..................", "..................", ".................."
+    };
+    static const char* kRain[15] = {
+      "........#####.....", "...###########....", "..#############...", ".###############..", ".###############..",
+      "..#############...", "..................", "....#....#....#...", "...#....#....#....", "..#....#....#.....",
+      "..................", ".....#....#....#..", "....#....#....#...", "...#....#....#....", ".................."
+    };
+    static const char* kSnow[15] = {
+      "........#####.....", "...###########....", "..#############...", ".###############..", ".###############..",
+      "..#############...", "..................", "...#....#....#....", "..###..###..###...", "...#....#....#....",
+      "..................", "......#....#......", ".....###..###.....", "......#....#......", ".................."
+    };
+    static const char* kStorm[15] = {
+      "........#####.....", "...###########....", "..#############...", ".###############..", ".###############..",
+      "..#############...", "........###.......", ".......###........", "......######......", ".........###......",
+      "........###.......", ".......###........", "......##..........", ".....#............", ".................."
+    };
 
     const char** icon = kCloud;
     if (w.wmo_code == 0) icon = kSun;
@@ -821,53 +849,61 @@ public:
     else if (w.wmo_code >= 95) icon = kStorm;
     else if (w.wmo_code >= 51) icon = kRain;
 
+    uint16_t dim_c = DimColor565(TFT_TEXT, 78);
+    uint16_t lbl_c = DimColor565(TFT_TEXT, 72);
+
     const int ix0 = px_margin;
-    const int iy0 = max(0, (bar_h - 14) / 2);
-    for (int r = 0; r < 7; ++r) {
-      for (int c = 0; c < 9; ++c) {
-        if (icon[r][c] == '#') {
-          sp.fillRect(ix0 + c * 2, iy0 + r * 2, 2, 2, TFT_TEXT);
-        }
+    const int iy0 = max(0, (bar_h - 15) / 2);
+    for (int r = 0; r < 15; ++r) {
+      for (int c = 0; c < 18; ++c) {
+        char ch = icon[r][c];
+        if (ch == '#') sp.drawPixel(ix0 + c, iy0 + r, TFT_TEXT);
+        else if (ch == '+') sp.drawPixel(ix0 + c, iy0 + r, dim_c);
       }
     }
 
     sp.loadFont(GetTickerFont());
     int fh = sp.fontHeight();
+    int asc = sp.gFont.ascent;
     int ty = max(0, (bar_h - fh) / 2 + 1);
-    uint16_t dim_c = DimColor565(TFT_TEXT, 78);
-    uint16_t lbl_c = DimColor565(TFT_TEXT, 64);
 
     String cur_s = String(w.temp_c) + "°";
     String rng_s = String(w.min_c) + "/" + String(w.max_c) + "°";
 
-    int cur_x = ix0 + 22;
+    int cur_x = ix0 + 23;
     sp.setTextColor(TFT_TEXT, TFT_BG);
     sp.drawString(cur_s, cur_x, ty);
     int cur_w = sp.textWidth(cur_s);
 
     sp.setTextColor(dim_c, TFT_BG);
     sp.drawString(rng_s, cur_x + cur_w + 6, ty);
+    int left_end = cur_x + cur_w + 6 + sp.textWidth(rng_s);
 
-    // Right side: pixel umbrella icon + superscript 6h / 24h rain percentages (always shows both)
-    static const char* kUmb[7] = { "...#...", ".#####.", "#######", "...#...", "...#...", ".#.#...", "..#...." };
-    auto drawMicro = [&](const char* txt, int mx, int my, uint16_t col) {
-      static const char* kM6[5] = { "###", "#..", "###", "#.#", "###" };
-      static const char* kM2[5] = { "###", "..#", "###", "#..", "###" };
-      static const char* kM4[5] = { "#.#", "#.#", "###", "..#", "..#" };
-      static const char* kMh[5] = { "#..", "#..", "###", "#.#", "#.#" };
+    // Right side: native 13x13 scalloped umbrella icon + legible 5x7 baseline-aligned 6h / 24h rain percentages
+    static const char* kUmb[13] = {
+      "......#......", "....#####....", "..#########..", ".###########.", "#############",
+      "###..###..###", "......#......", "......#......", "......#......", "......#......",
+      "....#.#......", ".....##......", "............."
+    };
+    auto drawMed = [&](const char* txt, int mx, int my, uint16_t col) {
+      static const char* kM6[7] = { ".###.", "#....", "####.", "#...#", "#...#", "#...#", ".###." };
+      static const char* kM2[7] = { ".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####" };
+      static const char* kM4[7] = { "...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#." };
+      static const char* kMh[7] = { "#...", "#...", "###.", "#..#", "#..#", "#..#", "#..#" };
       int cx = mx;
       for (const char* p = txt; *p; ++p) {
         const char** g = nullptr;
+        int gw = 5;
         if (*p == '6') g = kM6;
         else if (*p == '2') g = kM2;
         else if (*p == '4') g = kM4;
-        else if (*p == 'h') g = kMh;
+        else if (*p == 'h') { g = kMh; gw = 4; }
         if (g) {
-          for (int r = 0; r < 5; ++r)
-            for (int c = 0; c < 3; ++c)
+          for (int r = 0; r < 7; ++r)
+            for (int c = 0; c < gw; ++c)
               if (g[r][c] == '#') sp.drawPixel(cx + c, my + r, col);
         }
-        cx += 4;
+        cx += gw + 1;
       }
     };
 
@@ -875,26 +911,35 @@ public:
     String s24 = String(w.rain_day) + "%";
     int w6 = sp.textWidth(s6);
     int w24 = sp.textWidth(s24);
+    const int mw6 = 10;   // "6h" (5 + 1 + 4)
+    const int mw24 = 16;  // "24h" (5 + 1 + 5 + 1 + 4)
+    int total_r = 13 + 4 + mw6 + 2 + w6 + 7 + mw24 + 2 + w24;
+    if (tft.width() - px_margin - total_r < left_end + 6) {
+      // Extreme wide temps (e.g. -12° -15/-8° + 100%): omit first % to guarantee clean gap
+      s6 = String(w.rain_6h);
+      w6 = sp.textWidth(s6);
+    }
 
     int x24 = tft.width() - px_margin - w24;
-    int m24_x = x24 - 13;  // "24h" = 11px + 2px gap
-    int x6 = m24_x - 8 - w6;
-    int m6_x = x6 - 9;     // "6h" = 7px + 2px gap
-    int umb_x = m6_x - 18; // umbrella 14px + 4px gap
+    int m24_x = x24 - 2 - mw24;
+    int x6 = m24_x - 7 - w6;
+    int m6_x = x6 - 2 - mw6;
+    int umb_x = m6_x - 17;
+    int umb_y = max(0, (bar_h - 12) / 2);
+    int med_y = max(0, ty + asc - 7);
 
-    for (int r = 0; r < 7; ++r) {
-      for (int c = 0; c < 7; ++c) {
+    for (int r = 0; r < 13; ++r) {
+      for (int c = 0; c < 13; ++c) {
         if (kUmb[r][c] == '#') {
-          sp.fillRect(umb_x + c * 2, iy0 + r * 2, 2, 2, dim_c);
+          sp.drawPixel(umb_x + c, umb_y + r, dim_c);
         }
       }
     }
-    int micro_y = max(1, ty + 2);
-    drawMicro("6h", m6_x, micro_y, lbl_c);
+    drawMed("6h", m6_x, med_y, lbl_c);
     sp.setTextColor(TFT_TEXT, TFT_BG);
     sp.drawString(s6, x6, ty);
 
-    drawMicro("24h", m24_x, micro_y, lbl_c);
+    drawMed("24h", m24_x, med_y, lbl_c);
     sp.setTextColor(dim_c, TFT_BG);
     sp.drawString(s24, x24, ty);
     sp.unloadFont();
