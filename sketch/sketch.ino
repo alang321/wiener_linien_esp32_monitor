@@ -121,7 +121,18 @@ volatile int g_ota_progress_pct = 0;
 volatile bool g_boot_counter_cleared = false;
 volatile bool g_force_immediate_fetch = false;
 volatile bool g_need_mdns_restart = false;
+volatile bool g_force_weather_fetch = false;
 String g_status_message = "Lade Abfahrten...";
+
+struct WeatherState {
+  bool valid = false;
+  int temp_c = 0;
+  int min_c = 0;
+  int max_c = 0;
+  int rain_pct = 0;
+  int wmo_code = 0;
+};
+WeatherState g_weather;
 
 // 320x170 RGB565 PSRAM shadow framebuffer (108 KB in PSRAM, zero DRAM / SPI overhead)
 static constexpr int kFbW = 320;
@@ -235,6 +246,7 @@ struct Config {
       sunset_dim_enabled(true),
       sunset_brightness(25),
       font_style("led"),
+      weather_enabled(true),
       touch_mode("off"),
       touch_threshold(1200),
       touch_cycles(0x2000) {}
@@ -255,6 +267,7 @@ struct Config {
            && sunset_dim_enabled == o.sunset_dim_enabled
            && sunset_brightness == o.sunset_brightness
            && font_style == o.font_style
+           && weather_enabled == o.weather_enabled
            && touch_mode == o.touch_mode
            && touch_threshold == o.touch_threshold
            && touch_cycles == o.touch_cycles;
@@ -327,6 +340,9 @@ struct Config {
   const String& GetFontStyle() const { return font_style; }
   bool UseSmoothFont() const { return font_style == "smooth"; }
 
+  void SetWeatherEnabled(bool e) { weather_enabled = e; }
+  bool GetWeatherEnabled() const { return weather_enabled; }
+
   void SetTouchMode(const String& m) {
     if (m == "off" || m == "combined") {
       touch_mode = m;
@@ -370,6 +386,7 @@ private:
   bool sunset_dim_enabled;
   int sunset_brightness;
   String font_style;
+  bool weather_enabled;
   String touch_mode;
   int touch_threshold;
   int touch_cycles;
@@ -394,6 +411,7 @@ struct ConfigFileHandler {
     json["sunset_dim_enabled"] = cfg.GetSunsetDimEnabled();
     json["sunset_brightness"] = cfg.GetSunsetBrightness();
     json["font_style"] = cfg.GetFontStyle();
+    json["weather_enabled"] = cfg.GetWeatherEnabled();
     json["touch_mode"] = cfg.GetTouchMode();
     json["touch_threshold"] = cfg.GetTouchThreshold();
     json["touch_cycles"] = cfg.GetTouchCycles();
@@ -431,6 +449,7 @@ struct ConfigFileHandler {
             cfg.SetSunsetDimEnabled(json["sunset_dim_enabled"] | true);
             cfg.SetSunsetBrightness(json["sunset_brightness"] | 25);
             cfg.SetFontStyle(json["font_style"] | "led");
+            cfg.SetWeatherEnabled(json["weather_enabled"] | true);
             cfg.SetTouchMode(json["touch_mode"] | "off");
             cfg.SetTouchThreshold(json["touch_threshold"] | 1200);
             cfg.SetTouchCycles(json["touch_cycles"] | 0x2000);
@@ -651,7 +670,7 @@ struct ScrollIndex {
  */
 class Screen {
 public:
-  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false)
+  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false, bool show_weather = false)
     : sp_mid(&tft),
       sp_mid_w(0),
       sp_mid_h(0),
@@ -659,6 +678,7 @@ public:
       sp_tick_w(0),
       sp_tick_h(0),
       use_smooth(use_smooth),
+      show_weather(show_weather),
       px_max_width_name_text(0),
       px_max_width_pri_cd(0),
       px_max_width_sec_cd(0),
@@ -699,6 +719,7 @@ public:
     px_max_width_sec_cd = 0;
     px_min_text_sprite = std::numeric_limits<int>::max();
     last_layout_sig = "";
+    last_weather_drawn = "";
     lines_dirty = true;
     for (int i = 0; i < cnt_rows; ++i) {
       last_left_drawn[i] = "";
@@ -755,6 +776,74 @@ public:
 
   int GetSubLinesPerRow() const { return cnt_lines_in_row; }
   int GetRowCount() const { return cnt_rows; }
+  bool GetShowWeather() const { return show_weather; }
+
+  void DrawWeatherBar(const WeatherState& w) {
+    if (!show_weather || !w.valid) return;
+    String key = String(w.temp_c) + "|" + String(w.min_c) + "|" + String(w.max_c)
+                 + "|" + String(w.rain_pct) + "|" + String(w.wmo_code);
+    if (last_weather_drawn == key) return;
+    last_weather_drawn = key;
+
+    const int bar_y = ContentHeight() + 1;
+    const int bar_h = max(1, tft.height() - bar_y);
+    TFT_eSprite sp(&tft);
+    sp.createSprite(tft.width(), bar_h);
+    sp.setTextWrap(false, false);
+    sp.fillSprite(TFT_BG);
+
+    // 9x7 monochrome LED pixel weather icon (rendered 18x14px @ block=2)
+    static const char* kSun[7]   = { "....#....", ".#..#..#.", "..#####..", "#.#####.#", "..#####..", ".#..#..#.", "....#...." };
+    static const char* kPart[7]  = { ".#..#....", "..###....", ".###..##.", "....#####", "...######", "..#######", "...#####." };
+    static const char* kCloud[7] = { ".........", "...###...", "..#####..", ".#######.", "#########", ".#######.", "........." };
+    static const char* kFog[7]   = { ".........", ".#######.", ".........", "#######..", ".........", "..#######", "........." };
+    static const char* kRain[7]  = { "...###...", ".#######.", "#########", ".#######.", ".........", "..#..#.#.", ".#..#..#." };
+    static const char* kSnow[7]  = { "...###...", ".#######.", "#########", ".#######.", ".........", ".#..#..#.", "...#..#.." };
+    static const char* kStorm[7] = { "...###...", ".#######.", "#########", ".#######.", "....##...", "...##....", "....#...." };
+
+    const char** icon = kCloud;
+    if (w.wmo_code == 0) icon = kSun;
+    else if (w.wmo_code <= 2) icon = kPart;
+    else if (w.wmo_code == 3) icon = kCloud;
+    else if (w.wmo_code == 45 || w.wmo_code == 48) icon = kFog;
+    else if ((w.wmo_code >= 71 && w.wmo_code <= 77) || w.wmo_code == 85 || w.wmo_code == 86) icon = kSnow;
+    else if (w.wmo_code >= 95) icon = kStorm;
+    else if (w.wmo_code >= 51) icon = kRain;
+
+    const int ix0 = px_margin;
+    const int iy0 = max(0, (bar_h - 14) / 2);
+    for (int r = 0; r < 7; ++r) {
+      for (int c = 0; c < 9; ++c) {
+        if (icon[r][c] == '#') {
+          sp.fillRect(ix0 + c * 2, iy0 + r * 2, 2, 2, TFT_TEXT);
+        }
+      }
+    }
+
+    sp.loadFont(GetTickerFont());
+    int fh = sp.fontHeight();
+    int ty = max(0, (bar_h - fh) / 2 + 1);
+    uint16_t dim_c = DimColor565(TFT_TEXT, 78);
+
+    String cur_s = String(w.temp_c) + "°";
+    String rng_s = String(w.min_c) + "°/" + String(w.max_c) + "°";
+    String rain_s = "Regen " + String(w.rain_pct) + "%";
+
+    int cur_x = ix0 + 23;
+    sp.setTextColor(TFT_TEXT, TFT_BG);
+    sp.drawString(cur_s, cur_x, ty);
+    int cur_w = sp.textWidth(cur_s);
+
+    sp.setTextColor(dim_c, TFT_BG);
+    sp.drawString("· " + rng_s, cur_x + cur_w + 8, ty);
+
+    int rain_w = sp.textWidth(rain_s);
+    sp.drawString(rain_s, max(0, tft.width() - px_margin - rain_w), ty);
+    sp.unloadFont();
+
+    MirrorPushSprite(sp, 0, bar_y);
+    sp.deleteSprite();
+  }
 
   void PrepareLayout(const std::vector<ScreenEntity>& entities) {
     int n = min((int)entities.size(), cnt_rows);
@@ -855,7 +944,9 @@ public:
   }
 
 private:
-  int RowHeight() const { return tft.height() / cnt_rows; }
+  int FooterHeight() const { return show_weather ? 22 : 0; }
+  int ContentHeight() const { return tft.height() - FooterHeight(); }
+  int RowHeight() const { return ContentHeight() / cnt_rows; }
   int RowTopY(int idx_row) const { return idx_row * RowHeight(); }
   int SecGapPx() const { return (cnt_rows <= 2) ? 8 : 6; }
 
@@ -1179,11 +1270,13 @@ private:
   }
 
   void drawLines() const {
-    if (cnt_rows <= 1) return;
     int row_h = RowHeight();
     for (int i = 1; i < cnt_rows; ++i) {
       int y_cord = i * row_h - px_separate_line_height;
       MirrorFillRect(0, y_cord, tft.width(), px_separate_line_height, TFT_BLACK);
+    }
+    if (show_weather) {
+      MirrorFillRect(0, ContentHeight() - 1, tft.width(), 2, TFT_BLACK);
     }
   }
 
@@ -1250,6 +1343,7 @@ private:
   int sp_tick_w;
   int sp_tick_h;
   bool use_smooth;
+  bool show_weather;
   int mid_font_h;
   int ticker_font_h;
   int px_max_width_name_text;
@@ -1270,6 +1364,7 @@ private:
   std::vector<ScrollIndex> dest_scroll_idx;
   std::vector<ScrollIndex> tick_scroll_idx;
   String last_layout_sig;
+  String last_weather_drawn;
   bool lines_dirty;
   int px_min_text_sprite;
 };
@@ -1470,10 +1565,11 @@ public:
 
     const Config& cfg = global_settings.GetConfig();
     const int eff_rows = constrain((int)all_slots.size(), 1, 4);
+    const bool want_weather = cfg.GetWeatherEnabled() && g_weather.valid;
 
-    if (!p_screen || p_screen->GetRowCount() != eff_rows) {
+    if (!p_screen || p_screen->GetRowCount() != eff_rows || p_screen->GetShowWeather() != want_weather) {
       delete p_screen;
-      p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont());
+      p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont(), want_weather);
       MirrorFillScreen(TFT_BG);
       showing_status = false;
       g_need_full_redraw = false;
@@ -1504,6 +1600,7 @@ public:
 
     std::vector<RouteSlot> page_items = getCurrentPageSlots(eff_rows);
     DrawSlotsOnScreen(page_items, eff_rows);
+    if (want_weather && p_screen) p_screen->DrawWeatherBar(g_weather);
   }
 
   void drawStatusScreen(const String& msg) {
@@ -1897,6 +1994,43 @@ std::vector<DepartureItem> GetFilteredDepartures(const std::vector<DepartureItem
   return result;
 }
 
+bool FetchViennaWeather(WeatherState& out) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(5000);
+  http.setTimeout(7000);
+  http.setReuse(false);
+  http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
+  http.begin("https://api.open-meteo.com/v1/forecast?latitude=48.2082&longitude=16.3738"
+             "&current=temperature_2m,weather_code"
+             "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
+             "&timezone=Europe%2FVienna&forecast_days=1");
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) {
+    http.end();
+    return false;
+  }
+
+  StaticJsonDocument<1024> doc;
+  DeserializationError err = deserializeJson(doc, http.getStream());
+  http.end();
+  if (err) return false;
+
+  JsonObject cur = doc["current"];
+  JsonObject daily = doc["daily"];
+  if (!cur.containsKey("temperature_2m") || !daily.containsKey("temperature_2m_min")) return false;
+
+  out.temp_c = (int)lroundf(cur["temperature_2m"] | 0.0f);
+  out.wmo_code = cur["weather_code"] | 0;
+  out.min_c = (int)lroundf(daily["temperature_2m_min"][0] | 0.0f);
+  out.max_c = (int)lroundf(daily["temperature_2m_max"][0] | 0.0f);
+  out.rain_pct = constrain((int)(daily["precipitation_probability_max"][0] | 0), 0, 100);
+  out.valid = true;
+  return true;
+}
+
 
 //////////////////////////// Backlight, Solar Math & Night Mode ////////////////////////////
 
@@ -2135,14 +2269,21 @@ static const char* kCommonCss =
   ".bim-mover{animation:bimGlide 15s cubic-bezier(.35,.04,.28,1) infinite;}"
   ".star{animation:starTwinkle 3.4s ease-in-out infinite;}"
   ".bim-tag{position:absolute;top:7px;right:10px;font-size:.66rem;font-weight:600;letter-spacing:.05em;color:var(--muted);opacity:.72;pointer-events:none;}"
-  ".tft-bezel{background:linear-gradient(180deg,#1f232c 0%,#14171d 100%);border:1px solid #2d323e;border-top:3px solid var(--red);border-radius:12px;padding:9px 9px 7px;margin-bottom:12px;box-shadow:0 8px 22px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.05);}"
-  ".tft-glass{position:relative;background:#080c00;border-radius:6px;overflow:hidden;border:1px solid #040602;box-shadow:inset 0 0 14px rgba(0,0,0,.85);aspect-ratio:320/170;}"
+  ".wl-sign{margin:0 0 14px;}"
+  ".wl-housing{background:linear-gradient(180deg,#df2230 0%,#cc1a27 54%,#b51320 100%);border:1px solid #8a0f18;border-radius:9px;padding:7px 11px 7px;box-shadow:0 10px 24px rgba(0,0,0,.52),inset 0 1px 0 rgba(255,255,255,.24),inset 0 -2px 0 rgba(0,0,0,.22);}"
+  ".wl-hdr{display:flex;justify-content:space-between;align-items:baseline;padding:0 2px 5px;font-size:.73rem;font-weight:700;color:#fff;letter-spacing:.01em;text-shadow:0 1px 1px rgba(0,0,0,.25);}"
+  ".tft-glass{position:relative;background:#080c00;border-radius:3px;overflow:hidden;border:2px solid #141518;box-shadow:inset 0 2px 10px rgba(0,0,0,.92),0 1px 0 rgba(255,255,255,.16);aspect-ratio:320/170;}"
   ".tft-glass:after{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(255,255,255,.045) 0%,transparent 38%);pointer-events:none;}"
   ".tft-glass canvas{display:block;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges;}"
   ".tft-ov{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:.82rem;color:var(--amber);opacity:.78;background:rgba(8,12,0,.86);pointer-events:none;}"
-  ".tft-foot{display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding:0 2px;font-size:.68rem;color:var(--muted);}"
-  ".live-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--amber);margin-right:5px;box-shadow:0 0 6px var(--amber);vertical-align:1px;}"
-  ".live-dot.off{background:#525866;box-shadow:none;}"
+  ".wl-bolts{display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding:0 3px;}"
+  ".wl-screw{width:9px;height:9px;border-radius:50%;background:radial-gradient(circle at 35% 35%,#eef0f4 0%,#9ca3af 55%,#525864 100%);box-shadow:inset 0 0 0 1.5px rgba(0,0,0,.38),0 1px 1px rgba(255,255,255,.22);}"
+  ".wl-live{font-size:.64rem;font-weight:600;color:rgba(255,255,255,.82);letter-spacing:.03em;}"
+  ".live-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#ffe07d;margin-right:5px;box-shadow:0 0 6px #ffb414;vertical-align:1px;}"
+  ".live-dot.off{background:rgba(255,255,255,.35);box-shadow:none;}"
+  ".wl-plate{margin:0 11px;background:linear-gradient(180deg,#d8d4ca 0%,#eae6dd 26%,#e3dfd5 100%);color:#16181d;border-radius:0 0 5px 5px;padding:5px 10px 6px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;box-shadow:0 6px 14px rgba(0,0,0,.38),inset 0 4px 6px -3px rgba(0,0,0,.3);}"
+  ".wl-plate-name{font-size:.8rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
+  ".wl-plate-id{font-size:.66rem;color:#525761;font-variant-numeric:tabular-nums;flex:none;}"
   ".sec{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:12px;overflow:hidden;}"
   ".pad{padding:14px 16px;}"
   ".sec-h{font-size:.74rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px;}"
@@ -2333,15 +2474,22 @@ String BuildSettingsPage() {
        "<span></span></label></header>";
   h += kTramBanner;
 
-  // Pixel-exact 1:1 live mirror of the 320x170 physical TFT display
-  h += "<div class='tft-bezel'>"
+  // Authentic red Wiener Linien Haltestellenanzeiger housing wrapping the pixel-exact 320x170 live mirror
+  h += "<div class='wl-sign'>"
+       "<div class='wl-housing'>"
+       "<div class='wl-hdr'><span>Linie</span><span>Abfahrt in Minuten</span></div>"
        "<div class='tft-glass'>"
        "<canvas id='tft-live' width='320' height='170'></canvas>"
        "<div class='tft-ov' id='tft-ov'>Lade Live-Anzeige...</div>"
        "</div>"
-       "<div class='tft-foot'>"
-       "<span><span class='live-dot' id='live-dot'></span><span id='live-lbl'>Live-Spiegel</span></span>"
-       "<span>320 &times; 170 px</span>"
+       "<div class='wl-bolts'>"
+       "<span class='wl-screw'></span>"
+       "<span class='wl-live'><span class='live-dot' id='live-dot'></span><span id='live-lbl'>Live</span></span>"
+       "<span class='wl-screw'></span>"
+       "</div></div>"
+       "<div class='wl-plate'>"
+       "<span class='wl-plate-name' id='wl-plate-stops'>Wiener Linien</span>"
+       "<span class='wl-plate-id' id='wl-plate-id'>Wien</span>"
        "</div></div>";
 
   h += "<form method='POST' action='/save' id='cfg-form'>";
@@ -2427,6 +2575,12 @@ String BuildSettingsPage() {
        "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FFB414'\">Bernstein</button>"
        "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FF9500'\">Warm</button>"
        "</div>"
+       "<div class='split' style='margin-top:12px;'>"
+       "<div><div style='font-size:.9rem;font-weight:500;'>Wetterleiste (Wien)</div>"
+       "<div class='muted'>Aktuell, Tages-Min/Max &amp; Regen %</div></div>"
+       "<label class='sw'>"
+       "<input type='checkbox' name='weather_enabled' value='1'" + String(cfg.GetWeatherEnabled() ? " checked" : "") + ">"
+       "<span></span></label></div>"
        "<label>RBL:Linie[:Min] direkt bearbeiten (optional)</label>"
        "<input id='rbl-manual' placeholder='z.B. 2043:71, 2619:18, 4901:U3:5' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
        "<input type='hidden' name='filter' value=''>"
@@ -2506,6 +2660,13 @@ String BuildSettingsPage() {
        "function renderSelected(){"
        " const box=document.getElementById('selected-stops');"
        " const cnt=document.getElementById('row-cnt');if(cnt)cnt.textContent=selectedRbls.length+' / 4';"
+       " const ps=document.getElementById('wl-plate-stops'),pid=document.getElementById('wl-plate-id');"
+       " if(ps){"
+       "  const names=[];let firstRbl='';"
+       "  selectedRbls.forEach(tok=>{const p=splitTok(tok);if(!firstRbl&&p.rbl)firstRbl=p.rbl;const rec=stopsMap.get(p.rbl+':'+p.line)||stopsMap.get(p.rbl);if(rec&&rec[1]&&!names.includes(rec[1]))names.push(rec[1]);});"
+       "  ps.textContent=names.length?names.join(' \\u00b7 '):'Wiener Linien';"
+       "  if(pid)pid.textContent=firstRbl||'Wien';"
+       " }"
        " const sq=document.getElementById('stop-q');"
        " if(sq){const full=selectedRbls.length>=4;sq.disabled=full;sq.placeholder=full?'Maximal 4 Linien gew\\u00e4hlt':'Haltestelle, Linie oder Stop-ID suchen...';if(full){sq.value='';document.getElementById('stop-res').style.display='none';}}"
        " if(!selectedRbls.length){box.innerHTML='<div class=\"muted\">Noch keine Linie gew\\u00e4hlt.</div>';return;}"
@@ -2733,7 +2894,7 @@ String BuildSettingsPage() {
        "  }"
        "  ctx.putImageData(img,0,0);"
        "  if(ov)ov.style.display='none';"
-       "  if(dot)dot.classList.remove('off');if(lbl)lbl.textContent='Live-Spiegel';"
+       "  if(dot)dot.classList.remove('off');if(lbl)lbl.textContent='Live';"
        " }catch(e){}finally{screenBusy=false;}"
        "}"
        "async function refreshStatus(){"
@@ -3425,6 +3586,7 @@ void StartSettingsServer() {
     new_config.SetSunsetDimEnabled(settingsServer.hasArg("sunset_dim_enabled"));
     if (settingsServer.hasArg("sunset_brightness")) new_config.SetSunsetBrightness(settingsServer.arg("sunset_brightness").toInt());
     if (settingsServer.hasArg("font_style")) new_config.SetFontStyle(settingsServer.arg("font_style"));
+    new_config.SetWeatherEnabled(settingsServer.hasArg("weather_enabled"));
     if (settingsServer.hasArg("touch_mode")) new_config.SetTouchMode(settingsServer.arg("touch_mode"));
     if (settingsServer.hasArg("touch_threshold")) new_config.SetTouchThreshold(settingsServer.arg("touch_threshold").toInt());
     if (settingsServer.hasArg("touch_cycles")) new_config.SetTouchCycles(settingsServer.arg("touch_cycles").toInt());
@@ -3469,11 +3631,16 @@ void StartSettingsServer() {
       (old_config.GetLinesCountAsInt() != new_config.GetLinesCountAsInt())
       || (old_config.GetRotation() != new_config.GetRotation())
       || (old_config.GetTextColorAsString() != new_config.GetTextColorAsString())
-      || (old_config.GetFontStyle() != new_config.GetFontStyle());
+      || (old_config.GetFontStyle() != new_config.GetFontStyle())
+      || (old_config.GetWeatherEnabled() != new_config.GetWeatherEnabled());
 
     if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
       if (visual_changed) {
         g_apply_display_config = true;
+      }
+      if (new_config.GetWeatherEnabled() && !g_weather.valid) {
+        g_force_weather_fetch = true;
+        g_force_immediate_fetch = true;
       }
       if (rbl_or_filter_changed) {
         if (pTraficManager) pTraficManager->clearDepartures();
@@ -3771,6 +3938,8 @@ void UpdateDataTask(void* pvParameters) {
   int consecutive_errors = 0;
   int consecutive_net_errors = 0;
   unsigned long last_sleep_wifi_check_ms = 0;
+  unsigned long last_weather_fetch_ms = 0;
+  bool weather_ever_tried = false;
 
   while (true) {
     esp_task_wdt_reset();
@@ -3825,11 +3994,33 @@ void UpdateDataTask(void* pvParameters) {
     }
 
     String rbl_csv, filter_csv;
+    bool weather_on = false;
+    bool weather_valid = false;
     if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
       const Config& cfg = global_settings.GetConfig();
       rbl_csv = cfg.GetLinesRblAsString();
       filter_csv = cfg.GetLinesFilterAsString();
+      weather_on = cfg.GetWeatherEnabled();
+      weather_valid = g_weather.valid;
       xSemaphoreGive(dataMutex);
+    }
+
+    // Gently refresh Vienna weather every 15 minutes when weather footer is enabled
+    unsigned long weather_interval = weather_valid ? 900000UL : 60000UL;
+    if (weather_on && (g_force_weather_fetch || !weather_ever_tried || (millis() - last_weather_fetch_ms >= weather_interval))) {
+      g_force_weather_fetch = false;
+      weather_ever_tried = true;
+      last_weather_fetch_ms = millis();
+      WeatherState ws;
+      if (FetchViennaWeather(ws)) {
+        if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
+          g_weather = ws;
+          xSemaphoreGive(dataMutex);
+        }
+        Serial.printf("Vienna weather: %dC (%d/%dC), rain %d%%, wmo %d\n",
+                      ws.temp_c, ws.min_c, ws.max_c, ws.rain_pct, ws.wmo_code);
+      }
+      esp_task_wdt_reset();
     }
 
     int httpCode = 0;
@@ -3986,7 +4177,8 @@ void ScreenUpdateTask(void* pvParameters) {
         const Config& cfg = global_settings.GetConfig();
         tft.setRotation(cfg.GetRotation());
         delete p_screen;
-        p_screen = new Screen(cfg.GetLinesCountAsInt(), global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont());
+        p_screen = new Screen(cfg.GetLinesCountAsInt(), global_settings.cnt_screen_lines_per_rows,
+                              cfg.UseSmoothFont(), cfg.GetWeatherEnabled() && g_weather.valid);
         MirrorFillScreen(TFT_BG);
         g_need_full_redraw = true;
       }
