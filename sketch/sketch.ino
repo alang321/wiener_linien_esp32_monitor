@@ -247,6 +247,7 @@ struct Config {
       sunset_brightness(25),
       font_style("led"),
       weather_enabled(true),
+      ubahn_badge(true),
       touch_mode("off"),
       touch_threshold(1200),
       touch_cycles(0x2000) {}
@@ -268,6 +269,7 @@ struct Config {
            && sunset_brightness == o.sunset_brightness
            && font_style == o.font_style
            && weather_enabled == o.weather_enabled
+           && ubahn_badge == o.ubahn_badge
            && touch_mode == o.touch_mode
            && touch_threshold == o.touch_threshold
            && touch_cycles == o.touch_cycles;
@@ -343,6 +345,9 @@ struct Config {
   void SetWeatherEnabled(bool e) { weather_enabled = e; }
   bool GetWeatherEnabled() const { return weather_enabled; }
 
+  void SetUbahnBadge(bool e) { ubahn_badge = e; }
+  bool GetUbahnBadge() const { return ubahn_badge; }
+
   void SetTouchMode(const String& m) {
     if (m == "off" || m == "combined") {
       touch_mode = m;
@@ -387,6 +392,7 @@ private:
   int sunset_brightness;
   String font_style;
   bool weather_enabled;
+  bool ubahn_badge;
   String touch_mode;
   int touch_threshold;
   int touch_cycles;
@@ -412,6 +418,7 @@ struct ConfigFileHandler {
     json["sunset_brightness"] = cfg.GetSunsetBrightness();
     json["font_style"] = cfg.GetFontStyle();
     json["weather_enabled"] = cfg.GetWeatherEnabled();
+    json["ubahn_badge"] = cfg.GetUbahnBadge();
     json["touch_mode"] = cfg.GetTouchMode();
     json["touch_threshold"] = cfg.GetTouchThreshold();
     json["touch_cycles"] = cfg.GetTouchCycles();
@@ -450,6 +457,7 @@ struct ConfigFileHandler {
             cfg.SetSunsetBrightness(json["sunset_brightness"] | 25);
             cfg.SetFontStyle(json["font_style"] | "led");
             cfg.SetWeatherEnabled(json["weather_enabled"] | true);
+            cfg.SetUbahnBadge(json["ubahn_badge"] | true);
             cfg.SetTouchMode(json["touch_mode"] | "off");
             cfg.SetTouchThreshold(json["touch_threshold"] | 1200);
             cfg.SetTouchCycles(json["touch_cycles"] | 0x2000);
@@ -670,7 +678,7 @@ struct ScrollIndex {
  */
 class Screen {
 public:
-  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false, bool show_weather = false)
+  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false, bool show_weather = false, bool use_ubahn_badge = true)
     : sp_mid(&tft),
       sp_mid_w(0),
       sp_mid_h(0),
@@ -679,6 +687,7 @@ public:
       sp_tick_h(0),
       use_smooth(use_smooth),
       show_weather(show_weather),
+      use_ubahn_badge(use_ubahn_badge),
       px_max_width_name_text(0),
       px_max_width_pri_cd(0),
       px_max_width_sec_cd(0),
@@ -777,6 +786,7 @@ public:
   int GetSubLinesPerRow() const { return cnt_lines_in_row; }
   int GetRowCount() const { return cnt_rows; }
   bool GetShowWeather() const { return show_weather; }
+  bool GetUbahnBadge() const { return use_ubahn_badge; }
 
   void DrawWeatherBar(const WeatherState& w) {
     if (!show_weather || !w.valid) return;
@@ -964,7 +974,7 @@ private:
 
   int MeasureLeftSlotWidth(const String& name) const {
     if (name.isEmpty()) return 0;
-    String pill = UBahnPillGlyph(name);
+    String pill = use_ubahn_badge ? UBahnPillGlyph(name) : String("");
     if (!pill.isEmpty()) {
       return MeasureSmoothWidth(GetPrimaryFont(), pill);
     }
@@ -1000,7 +1010,7 @@ private:
 
     if (!name.isEmpty()) {
       String main_part, suf_part;
-      String pill = UBahnPillGlyph(name);
+      String pill = use_ubahn_badge ? UBahnPillGlyph(name) : String("");
       if (!pill.isEmpty()) {
         // Baked monochrome Vienna U-Bahn pill (U1-U6): LED dot-matrix in LED mode, smooth in Glatt mode
         sprite.loadFont(GetPrimaryFont());
@@ -1344,6 +1354,7 @@ private:
   int sp_tick_h;
   bool use_smooth;
   bool show_weather;
+  bool use_ubahn_badge;
   int mid_font_h;
   int ticker_font_h;
   int px_max_width_name_text;
@@ -1567,9 +1578,11 @@ public:
     const int eff_rows = constrain((int)all_slots.size(), 1, 4);
     const bool want_weather = cfg.GetWeatherEnabled() && g_weather.valid;
 
-    if (!p_screen || p_screen->GetRowCount() != eff_rows || p_screen->GetShowWeather() != want_weather) {
+    if (!p_screen || p_screen->GetRowCount() != eff_rows || p_screen->GetShowWeather() != want_weather
+        || p_screen->GetUbahnBadge() != cfg.GetUbahnBadge()) {
       delete p_screen;
-      p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont(), want_weather);
+      p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows,
+                            cfg.UseSmoothFont(), want_weather, cfg.GetUbahnBadge());
       MirrorFillScreen(TFT_BG);
       showing_status = false;
       g_need_full_redraw = false;
@@ -2581,6 +2594,12 @@ String BuildSettingsPage() {
        "<label class='sw'>"
        "<input type='checkbox' name='weather_enabled' value='1'" + String(cfg.GetWeatherEnabled() ? " checked" : "") + ">"
        "<span></span></label></div>"
+       "<div class='split' style='margin-top:12px;'>"
+       "<div><div style='font-size:.9rem;font-weight:500;'>U-Bahn-Symbol</div>"
+       "<div class='muted'>Quadrat-Badge statt normalem Text</div></div>"
+       "<label class='sw'>"
+       "<input type='checkbox' name='ubahn_badge' value='1'" + String(cfg.GetUbahnBadge() ? " checked" : "") + ">"
+       "<span></span></label></div>"
        "<label>RBL:Linie[:Min] direkt bearbeiten (optional)</label>"
        "<input id='rbl-manual' placeholder='z.B. 2043:71, 2619:18, 4901:U3:5' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
        "<input type='hidden' name='filter' value=''>"
@@ -3587,6 +3606,7 @@ void StartSettingsServer() {
     if (settingsServer.hasArg("sunset_brightness")) new_config.SetSunsetBrightness(settingsServer.arg("sunset_brightness").toInt());
     if (settingsServer.hasArg("font_style")) new_config.SetFontStyle(settingsServer.arg("font_style"));
     new_config.SetWeatherEnabled(settingsServer.hasArg("weather_enabled"));
+    new_config.SetUbahnBadge(settingsServer.hasArg("ubahn_badge"));
     if (settingsServer.hasArg("touch_mode")) new_config.SetTouchMode(settingsServer.arg("touch_mode"));
     if (settingsServer.hasArg("touch_threshold")) new_config.SetTouchThreshold(settingsServer.arg("touch_threshold").toInt());
     if (settingsServer.hasArg("touch_cycles")) new_config.SetTouchCycles(settingsServer.arg("touch_cycles").toInt());
@@ -3632,7 +3652,8 @@ void StartSettingsServer() {
       || (old_config.GetRotation() != new_config.GetRotation())
       || (old_config.GetTextColorAsString() != new_config.GetTextColorAsString())
       || (old_config.GetFontStyle() != new_config.GetFontStyle())
-      || (old_config.GetWeatherEnabled() != new_config.GetWeatherEnabled());
+      || (old_config.GetWeatherEnabled() != new_config.GetWeatherEnabled())
+      || (old_config.GetUbahnBadge() != new_config.GetUbahnBadge());
 
     if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
       if (visual_changed) {
@@ -4178,7 +4199,8 @@ void ScreenUpdateTask(void* pvParameters) {
         tft.setRotation(cfg.GetRotation());
         delete p_screen;
         p_screen = new Screen(cfg.GetLinesCountAsInt(), global_settings.cnt_screen_lines_per_rows,
-                              cfg.UseSmoothFont(), cfg.GetWeatherEnabled() && g_weather.valid);
+                              cfg.UseSmoothFont(), cfg.GetWeatherEnabled() && g_weather.valid,
+                              cfg.GetUbahnBadge());
         MirrorFillScreen(TFT_BG);
         g_need_full_redraw = true;
       }
@@ -4571,7 +4593,9 @@ void setup() {
   pTraficManager = new TraficManager();
   p_screen = new Screen(global_settings.GetConfig().GetLinesCountAsInt(),
                         global_settings.cnt_screen_lines_per_rows,
-                        global_settings.GetConfig().UseSmoothFont());
+                        global_settings.GetConfig().UseSmoothFont(),
+                        false,
+                        global_settings.GetConfig().GetUbahnBadge());
 
   // Arm 90s hardware Task Watchdog (auto-reboots if TLS/Wi-Fi/render ever hangs)
   esp_task_wdt_init(90, true);
