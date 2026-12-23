@@ -123,6 +123,47 @@ volatile bool g_force_immediate_fetch = false;
 volatile bool g_need_mdns_restart = false;
 String g_status_message = "Lade Abfahrten...";
 
+// 320x170 RGB565 PSRAM shadow framebuffer (108 KB in PSRAM, zero DRAM / SPI overhead)
+static constexpr int kFbW = 320;
+static constexpr int kFbH = 170;
+uint16_t* g_shadow_fb = nullptr;
+
+static inline void MirrorFillScreen(uint16_t color) {
+  tft.fillScreen(color);
+  if (!g_shadow_fb) return;
+  uint16_t sw = (uint16_t)((color >> 8) | (color << 8));
+  for (int i = 0; i < kFbW * kFbH; ++i) g_shadow_fb[i] = sw;
+}
+
+static inline void MirrorFillRect(int x, int y, int w, int h, uint16_t color) {
+  tft.fillRect(x, y, w, h, color);
+  if (!g_shadow_fb) return;
+  int x0 = max(0, x), y0 = max(0, y);
+  int x1 = min(kFbW, x + w), y1 = min(kFbH, y + h);
+  if (x0 >= x1 || y0 >= y1) return;
+  uint16_t sw = (uint16_t)((color >> 8) | (color << 8));
+  for (int yy = y0; yy < y1; ++yy) {
+    uint16_t* row = g_shadow_fb + yy * kFbW;
+    for (int xx = x0; xx < x1; ++xx) row[xx] = sw;
+  }
+}
+
+static inline void MirrorPushSprite(TFT_eSprite& sp, int x, int y) {
+  sp.pushSprite(x, y);
+  if (!g_shadow_fb) return;
+  const uint16_t* src = (const uint16_t*)sp.getPointer();
+  if (!src) return;
+  int sw = sp.width(), sh = sp.height();
+  int x0 = max(0, x), y0 = max(0, y);
+  int x1 = min(kFbW, x + sw), y1 = min(kFbH, y + sh);
+  if (x0 >= x1 || y0 >= y1) return;
+  int copy_w = x1 - x0;
+  int sx0 = x0 - x;
+  for (int yy = y0; yy < y1; ++yy) {
+    memcpy(g_shadow_fb + yy * kFbW + x0, src + (yy - y) * sw + sx0, (size_t)copy_w * sizeof(uint16_t));
+  }
+}
+
 // Touch diagnostics & runtime state
 struct TouchRuntimeState {
   bool has_cst816s = false;
@@ -905,7 +946,7 @@ private:
       }
     }
 
-    sprite.pushSprite(px_margin, row_y);
+    MirrorPushSprite(sprite, px_margin, row_y);
     sprite.deleteSprite();
   }
 
@@ -973,7 +1014,7 @@ private:
       }
     }
 
-    sprite.pushSprite(tft.width() - px_margin - slot_w, row_y);
+    MirrorPushSprite(sprite, tft.width() - px_margin - slot_w, row_y);
     sprite.deleteSprite();
   }
 
@@ -1059,7 +1100,7 @@ private:
             sp_mid.drawString(dest_str, 0, y_dest);
           }
         }
-        sp_mid.pushSprite(x_cord, row_y);
+        MirrorPushSprite(sp_mid, x_cord, row_y);
       }
 
       // Bottom strip: disruption ticker with pinned (i) icon + single-burst contiguous pushSprite
@@ -1087,7 +1128,7 @@ private:
       // Mask left edge and draw crisp stationary (i) info icon (LED-pixelated or smooth)
       sp_tick.fillRect(0, 0, icon_area, tick_h, TFT_BG);
       sp_tick.drawString(WL_INFO_UTF8, 0, 0);
-      sp_tick.pushSprite(x_cord, row_y + y_tick);
+      MirrorPushSprite(sp_tick, x_cord, row_y + y_tick);
       return;
     }
 
@@ -1134,7 +1175,7 @@ private:
       }
     }
 
-    sp_mid.pushSprite(x_cord, row_y);
+    MirrorPushSprite(sp_mid, x_cord, row_y);
   }
 
   void drawLines() const {
@@ -1142,14 +1183,14 @@ private:
     int row_h = RowHeight();
     for (int i = 1; i < cnt_rows; ++i) {
       int y_cord = i * row_h - px_separate_line_height;
-      tft.fillRect(0, y_cord, tft.width(), px_separate_line_height, TFT_BLACK);
+      MirrorFillRect(0, y_cord, tft.width(), px_separate_line_height, TFT_BLACK);
     }
   }
 
   void SetMaxNameTextWidth_px(int px_w) {
     if (px_w > px_max_width_name_text) {
       px_max_width_name_text = px_w;
-      tft.fillScreen(TFT_BG);
+      MirrorFillScreen(TFT_BG);
       lines_dirty = true;
       for (int i = 0; i < cnt_rows; ++i) {
         last_left_drawn[i] = "";
@@ -1171,7 +1212,7 @@ private:
       changed = true;
     }
     if (changed) {
-      tft.fillScreen(TFT_BG);
+      MirrorFillScreen(TFT_BG);
       lines_dirty = true;
       for (int i = 0; i < cnt_rows; ++i) {
         last_left_drawn[i] = "";
@@ -1433,12 +1474,12 @@ public:
     if (!p_screen || p_screen->GetRowCount() != eff_rows) {
       delete p_screen;
       p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont());
-      tft.fillScreen(TFT_BG);
+      MirrorFillScreen(TFT_BG);
       showing_status = false;
       g_need_full_redraw = false;
       last_status_drawn = "";
     } else if (showing_status || g_need_full_redraw) {
-      tft.fillScreen(TFT_BG);
+      MirrorFillScreen(TFT_BG);
       p_screen->ResetLayout();
       showing_status = false;
       g_need_full_redraw = false;
@@ -1454,7 +1495,7 @@ public:
       } else if (now - last_page_switch_ms >= (unsigned long)global_settings.ms_page_cycle_interval) {
         last_page_switch_ms = now;
         page_index = (page_index + 1) % total_pages;
-        tft.fillScreen(TFT_BG);
+        MirrorFillScreen(TFT_BG);
         if (p_screen) p_screen->ResetLayout();
       }
     } else {
@@ -1470,7 +1511,7 @@ public:
     String footer = GetHostname() + ".local" + (time_str.length() ? (" · " + time_str) : "");
     bool full_redraw = (!showing_status || last_status_drawn != msg || g_need_full_redraw);
     if (full_redraw) {
-      tft.fillScreen(TFT_BG);
+      MirrorFillScreen(TFT_BG);
       TFT_eSprite sp(&tft);
       sp.createSprite(tft.width(), 40);
       sp.fillSprite(TFT_BG);
@@ -1479,7 +1520,7 @@ public:
       sp.setTextDatum(MC_DATUM);
       sp.drawString(msg, tft.width() / 2, 20);
       sp.unloadFont();
-      sp.pushSprite(0, tft.height() / 2 - 28);
+      MirrorPushSprite(sp, 0, tft.height() / 2 - 28);
       sp.deleteSprite();
       showing_status = true;
       g_need_full_redraw = false;
@@ -1495,7 +1536,7 @@ public:
       sp.setTextDatum(MC_DATUM);
       sp.drawString(footer, tft.width() / 2, 12);
       sp.unloadFont();
-      sp.pushSprite(0, tft.height() - 28);
+      MirrorPushSprite(sp, 0, tft.height() - 28);
       sp.deleteSprite();
       last_footer_drawn = footer;
     }
@@ -2094,21 +2135,14 @@ static const char* kCommonCss =
   ".bim-mover{animation:bimGlide 15s cubic-bezier(.35,.04,.28,1) infinite;}"
   ".star{animation:starTwinkle 3.4s ease-in-out infinite;}"
   ".bim-tag{position:absolute;top:7px;right:10px;font-size:.66rem;font-weight:600;letter-spacing:.05em;color:var(--muted);opacity:.72;pointer-events:none;}"
-  ".led-case{background:#0b0d07;border:1px solid #2b2720;border-top:3px solid var(--red);border-radius:11px;padding:10px 13px;margin-bottom:12px;box-shadow:inset 0 0 18px rgba(0,0,0,.75);}"
-  ".led-row{display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px solid #181a12;}"
-  ".led-row:last-child{border-bottom:none;padding-bottom:2px;}"
-  ".led-row:first-child{padding-top:2px;}"
-  ".led-line{min-width:34px;font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-weight:700;font-size:1.05rem;color:var(--amber);text-shadow:0 0 8px rgba(255,180,20,.32);}"
-  ".led-ub{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:5px;background:var(--amber);color:#0b0d07;font-size:.86rem;font-weight:800;text-shadow:none;box-shadow:0 0 8px rgba(255,180,20,.28);}"
-  ".led-mid{flex:1;min-width:0;}"
-  ".led-dest{font-size:.92rem;color:var(--amber);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 0 6px rgba(255,180,20,.22);}"
-  ".led-u{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:3px;background:var(--amber);color:#0b0d07;font-size:.66rem;font-weight:800;vertical-align:1px;margin-left:3px;text-shadow:none;}"
-  ".led-info{font-size:.73rem;color:var(--amber);opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;}"
-  ".led-i{display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;border-radius:50%;background:var(--amber);color:#0b0d07;font-size:.62rem;font-weight:800;margin-right:4px;vertical-align:1px;}"
-  ".led-cds{display:flex;align-items:baseline;gap:6px;flex:none;font-family:ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;}"
-  ".led-p{min-width:22px;text-align:right;font-size:1.18rem;font-weight:700;color:var(--amber);text-shadow:0 0 9px rgba(255,180,20,.38);}"
-  ".led-s{min-width:20px;text-align:left;font-size:.84rem;font-weight:600;color:var(--amber);opacity:.75;}"
-  ".led-empty{text-align:center;padding:8px 0;font-size:.82rem;color:var(--amber);opacity:.65;}"
+  ".tft-bezel{background:linear-gradient(180deg,#1f232c 0%,#14171d 100%);border:1px solid #2d323e;border-top:3px solid var(--red);border-radius:12px;padding:9px 9px 7px;margin-bottom:12px;box-shadow:0 8px 22px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.05);}"
+  ".tft-glass{position:relative;background:#080c00;border-radius:6px;overflow:hidden;border:1px solid #040602;box-shadow:inset 0 0 14px rgba(0,0,0,.85);aspect-ratio:320/170;}"
+  ".tft-glass:after{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(255,255,255,.045) 0%,transparent 38%);pointer-events:none;}"
+  ".tft-glass canvas{display:block;width:100%;height:100%;image-rendering:pixelated;image-rendering:crisp-edges;}"
+  ".tft-ov{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:.82rem;color:var(--amber);opacity:.78;background:rgba(8,12,0,.86);pointer-events:none;}"
+  ".tft-foot{display:flex;justify-content:space-between;align-items:center;margin-top:6px;padding:0 2px;font-size:.68rem;color:var(--muted);}"
+  ".live-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--amber);margin-right:5px;box-shadow:0 0 6px var(--amber);vertical-align:1px;}"
+  ".live-dot.off{background:#525866;box-shadow:none;}"
   ".sec{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:12px;overflow:hidden;}"
   ".pad{padding:14px 16px;}"
   ".sec-h{font-size:.74rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px;}"
@@ -2299,8 +2333,16 @@ String BuildSettingsPage() {
        "<span></span></label></header>";
   h += kTramBanner;
 
-  // Live miniature replica of the amber LED monitor
-  h += "<div class='led-case' id='led-board'><div class='led-empty'>Lade Abfahrten...</div></div>";
+  // Pixel-exact 1:1 live mirror of the 320x170 physical TFT display
+  h += "<div class='tft-bezel'>"
+       "<div class='tft-glass'>"
+       "<canvas id='tft-live' width='320' height='170'></canvas>"
+       "<div class='tft-ov' id='tft-ov'>Lade Live-Anzeige...</div>"
+       "</div>"
+       "<div class='tft-foot'>"
+       "<span><span class='live-dot' id='live-dot'></span><span id='live-lbl'>Live-Spiegel</span></span>"
+       "<span>320 &times; 170 px</span>"
+       "</div></div>";
 
   h += "<form method='POST' action='/save' id='cfg-form'>";
 
@@ -2632,7 +2674,7 @@ String BuildSettingsPage() {
        "   msg.textContent='Gespeichert.';"
        "   if(d.hostname)document.getElementById('st-host').textContent=d.hostname+'.local';"
        "   document.getElementById('pass').value='';"
-       "   refreshStatus();setTimeout(refreshBoard,1800);"
+       "   refreshStatus();setTimeout(refreshBoard,600);setTimeout(refreshBoard,2200);"
        "   setTimeout(()=>{if(msg.textContent==='Gespeichert.')msg.textContent='';},3000);"
        "  }"
        " }catch(err){btn.disabled=false;btn.textContent='Speichern';msg.textContent='Fehler beim Speichern.';}"
@@ -2664,26 +2706,35 @@ String BuildSettingsPage() {
        " else{if(st)st.setAttribute('opacity','0');}"
        "}"
        "function escH(s){return(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}"
+       "let screenBusy=false;"
        "async function refreshBoard(){"
-       " const box=document.getElementById('led-board');if(!box)return;"
+       " if(document.hidden||screenBusy)return;"
+       " const cv=document.getElementById('tft-live'),ov=document.getElementById('tft-ov'),dot=document.getElementById('live-dot'),lbl=document.getElementById('live-lbl');"
+       " if(!cv)return;"
+       " screenBusy=true;"
        " try{"
-       "  const r=await fetch('/api/departures');const d=await r.json();"
-       "  if(d.color)box.style.setProperty('--amber',d.color);"
-       "  if(!d.display_on&&d.in_night){box.innerHTML='<div class=\"led-empty\">Nachtmodus &middot; Display schl\\u00e4ft</div>';return;}"
-       "  if(!d.rows||!d.rows.length){box.innerHTML='<div class=\"led-empty\">'+escH(d.status||'Keine Abfahrten')+'</div>';return;}"
-       "  let html='';"
-       "  d.rows.forEach(rw=>{"
-       "   const u=/^U\\d$/i.test(rw.line||'');"
-       "   const lhtml=u?'<span class=\"led-ub\">'+escH(rw.line.toUpperCase())+'</span>':escH(rw.line);"
-       "   const dest=escH(rw.towards||'').replace(/\\[U\\]/g,'<span class=\"led-u\">U</span>');"
-       "   const p=(rw.cd&&rw.cd.length)?(rw.cd[0]<=0?'*':String(rw.cd[0])):'--';"
-       "   const s=(rw.cd&&rw.cd.length>1)?String(rw.cd[1]):'';"
-       "   html+='<div class=\"led-row\"><div class=\"led-line\">'+lhtml+'</div><div class=\"led-mid\"><div class=\"led-dest\">'+dest+'</div>';"
-       "   if(rw.info)html+='<div class=\"led-info\"><span class=\"led-i\">i</span>'+escH(rw.info)+'</div>';"
-       "   html+='</div><div class=\"led-cds\"><span class=\"led-p\">'+p+'</span><span class=\"led-s\">'+s+'</span></div></div>';"
-       "  });"
-       "  box.innerHTML=html;"
-       " }catch(e){}"
+       "  const r=await fetch('/api/screen',{cache:'no-store'});"
+       "  if(r.status===204){"
+       "   if(ov){ov.textContent='Display schl\\u00e4ft';ov.style.display='flex';}"
+       "   if(dot)dot.classList.add('off');if(lbl)lbl.textContent='Standby';"
+       "   return;"
+       "  }"
+       "  if(!r.ok)return;"
+       "  const buf=new Uint8Array(await r.arrayBuffer());"
+       "  const ctx=cv.getContext('2d');"
+       "  const img=ctx.createImageData(320,170),px=img.data;"
+       "  let o=0,lim=320*170*4;"
+       "  for(let i=0;i+2<buf.length&&o<lim;i+=3){"
+       "   let cnt=buf[i];"
+       "   const c=(buf[i+1]<<8)|buf[i+2];"
+       "   const b5=(c>>11)&31,g6=(c>>5)&63,r5=c&31;"
+       "   const rr=(r5<<3)|(r5>>2),gg=(g6<<2)|(g6>>4),bb=(b5<<3)|(b5>>2);"
+       "   while(cnt-->0&&o<lim){px[o++]=rr;px[o++]=gg;px[o++]=bb;px[o++]=255;}"
+       "  }"
+       "  ctx.putImageData(img,0,0);"
+       "  if(ov)ov.style.display='none';"
+       "  if(dot)dot.classList.remove('off');if(lbl)lbl.textContent='Live-Spiegel';"
+       " }catch(e){}finally{screenBusy=false;}"
        "}"
        "async function refreshStatus(){"
        " try{const r=await fetch('/api/status');const d=await r.json();"
@@ -2710,7 +2761,7 @@ String BuildSettingsPage() {
        " }catch(e){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Scan fehlgeschlagen.</div>';}"
        " btn.disabled=false;btn.textContent='Erneut suchen';"
        "}"
-       "updateSky();loadStops();refreshStatus();refreshBoard();setInterval(refreshStatus,5000);setInterval(refreshBoard,10000);"
+       "updateSky();loadStops();refreshStatus();refreshBoard();setInterval(refreshStatus,5000);setInterval(refreshBoard,1500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshBoard();});"
        "</script></body></html>";
   return h;
 }
@@ -3107,6 +3158,51 @@ void StartSettingsServer() {
       xSemaphoreGive(dataMutex);
     }
     settingsServer.send(200, "application/json", out);
+  });
+
+  // Pixel-exact RLE-compressed 320x170 BGR565 framebuffer mirror from PSRAM
+  settingsServer.on("/api/screen", HTTP_GET, []() {
+    if (!g_shadow_fb || g_display_is_asleep || ComputeTargetBrightness() == 0) {
+      settingsServer.send(204, "text/plain", "");
+      return;
+    }
+    const size_t fb_bytes = (size_t)kFbW * (size_t)kFbH * sizeof(uint16_t);
+    uint16_t* snap = (uint16_t*)ps_malloc(fb_bytes);
+    uint8_t* rle = (uint8_t*)ps_malloc((size_t)kFbW * (size_t)kFbH * 3);
+    if (!snap || !rle) {
+      if (snap) free(snap);
+      if (rle) free(rle);
+      settingsServer.send(503, "text/plain", "");
+      return;
+    }
+    bool copied = false;
+    if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(150)) == pdTRUE) {
+      memcpy(snap, g_shadow_fb, fb_bytes);
+      copied = true;
+      xSemaphoreGive(dataMutex);
+    }
+    if (!copied) {
+      free(rle);
+      free(snap);
+      settingsServer.send(503, "text/plain", "");
+      return;
+    }
+    size_t rle_len = 0;
+    const int total = kFbW * kFbH;
+    int i = 0;
+    while (i < total) {
+      uint16_t v = snap[i];
+      uint8_t run = 1;
+      while (run < 255 && (i + run) < total && snap[i + run] == v) run++;
+      rle[rle_len++] = run;
+      rle[rle_len++] = (uint8_t)(v & 0xFF);
+      rle[rle_len++] = (uint8_t)(v >> 8);
+      i += run;
+    }
+    settingsServer.sendHeader("Cache-Control", "no-store");
+    settingsServer.send_P(200, "application/octet-stream", (const char*)rle, rle_len);
+    free(rle);
+    free(snap);
   });
 
   // Live status JSON
@@ -3868,7 +3964,6 @@ void ScreenUpdateTask(void* pvParameters) {
       tft.writecommand(0x11);  // ST7789 SLPOUT
       vTaskDelay(pdMS_TO_TICKS(120));
       tft.writecommand(0x29);  // ST7789 DISPON
-      tft.fillScreen(TFT_BG);
       g_display_is_asleep = false;
       g_need_full_redraw = true;
       applied_bright = 1.0f;
@@ -3892,7 +3987,7 @@ void ScreenUpdateTask(void* pvParameters) {
         tft.setRotation(cfg.GetRotation());
         delete p_screen;
         p_screen = new Screen(cfg.GetLinesCountAsInt(), global_settings.cnt_screen_lines_per_rows, cfg.UseSmoothFont());
-        tft.fillScreen(TFT_BG);
+        MirrorFillScreen(TFT_BG);
         g_need_full_redraw = true;
       }
       pTraficManager->updateScreen();
@@ -4218,6 +4313,7 @@ void setup() {
 
   // Initialize TFT & PWM backlight (keep dark on silent self-heal reboots to avoid 3 AM flashes)
   tft.begin();
+  g_shadow_fb = (uint16_t*)ps_malloc((size_t)kFbW * (size_t)kFbH * sizeof(uint16_t));
   // Bump ST7789 refresh rate to ~90 Hz (FRCTR2=0x05) so fast contiguous sprite pushes
   // avoid 55Hz/60Hz horizontal scanout tearing on the rotated 170x320 panel
   tft.writecommand(0xC6);
@@ -4226,7 +4322,7 @@ void setup() {
   ledcSetup(BL_LEDC_CHANNEL, BL_LEDC_FREQ, BL_LEDC_RES);
   ledcAttachPin(PIN_TFT_BL, BL_LEDC_CHANNEL);
   SetBacklightPercent(silent_reboot ? 0 : g_live_brightness);
-  tft.fillScreen(TFT_BG);
+  MirrorFillScreen(TFT_BG);
 
   // Check if user power-cycled 5 times quickly (buttonless Wi-Fi reset)
   bool force_wifi_portal = CheckPowerCycleReset();
