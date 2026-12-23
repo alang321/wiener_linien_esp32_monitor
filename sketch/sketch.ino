@@ -120,6 +120,7 @@ volatile bool g_ota_in_progress = false;
 volatile int g_ota_progress_pct = 0;
 volatile bool g_boot_counter_cleared = false;
 volatile bool g_force_immediate_fetch = false;
+volatile bool g_need_mdns_restart = false;
 String g_status_message = "Lade Abfahrten...";
 
 // Touch diagnostics & runtime state
@@ -1823,7 +1824,9 @@ String GetJson(const String& rbl_csv, int& out_http_code) {
   if (url.isEmpty()) return "";
 
   HTTPClient http;
+  http.setConnectTimeout(8000);
   http.setTimeout(10000);
+  http.setReuse(false);
   http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
   Serial.println(url);
   http.begin(url);
@@ -2973,12 +2976,44 @@ static String BuildApSetupPage() {
   return h;
 }
 
-void StartSettingsServer() {
+void RestartMdns() {
   String host = GetHostname();
+  MDNS.end();
   if (MDNS.begin(host.c_str())) {
     MDNS.addService("http", "tcp", 80);
-    Serial.println("Settings: http://" + host + ".local/");
+    Serial.println("mDNS ready: http://" + host + ".local/");
   }
+}
+
+bool ReconnectSavedWifi(int timeout_ms = 12000) {
+  String saved_ssid, saved_pass;
+  if (!LoadSavedWifi(saved_ssid, saved_pass)) return false;
+
+  Serial.println("Reconnecting Wi-Fi cleanly: " + saved_ssid);
+  WiFi.disconnect(false);
+  vTaskDelay(pdMS_TO_TICKS(400));
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
+  WiFi.setHostname(GetHostname().c_str());
+  WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && (int)(millis() - start) < timeout_ms) {
+    if (g_ota_in_progress) return false;
+    vTaskDelay(pdMS_TO_TICKS(250));
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    g_need_mdns_restart = true;
+    Serial.print("Wi-Fi reconnected, IP: ");
+    Serial.println(WiFi.localIP());
+    return true;
+  }
+  return false;
+}
+
+void StartSettingsServer() {
+  RestartMdns();
   Serial.print("Settings: http://");
   Serial.println(WiFi.localIP());
 
@@ -3297,6 +3332,8 @@ void WiFiManagerTask(bool force_portal) {
     tft.setTextDatum(TL_DATUM);
 
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
     WiFi.setHostname(GetHostname().c_str());
     WiFi.begin(saved_ssid.c_str(), saved_pass.c_str());
 
@@ -3417,6 +3454,8 @@ void WiFiManagerTask(bool force_portal) {
         dnsServer.stop();
         WiFi.softAPdisconnect(true);
         WiFi.mode(WIFI_STA);
+        WiFi.setSleep(false);
+        WiFi.setAutoReconnect(true);
         tft.fillScreen(TFT_BG);
         return;
       }
@@ -3469,6 +3508,10 @@ void ShowStartupInfoScreen(bool show_countdown) {
 
 void WebServerTask(void* pvParameters) {
   while (true) {
+    if (g_need_mdns_restart && WiFi.status() == WL_CONNECTED && !g_ota_in_progress) {
+      g_need_mdns_restart = false;
+      RestartMdns();
+    }
     settingsServer.handleClient();
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -3477,6 +3520,8 @@ void WebServerTask(void* pvParameters) {
 void UpdateDataTask(void* pvParameters) {
   const int delay_planned_ms = global_settings.ms_task_delay_data_update;
   int consecutive_errors = 0;
+  int consecutive_net_errors = 0;
+  unsigned long last_sleep_wifi_check_ms = 0;
 
   while (true) {
     if (g_ota_in_progress) {
@@ -3484,8 +3529,13 @@ void UpdateDataTask(void* pvParameters) {
       continue;
     }
 
-    // Pause API polling while display is sleeping at night / manually off
+    // Pause API polling while display is sleeping at night / manually off,
+    // but still keep Wi-Fi & mDNS alive if the router drops us overnight.
     if (g_display_is_asleep && !g_force_immediate_fetch) {
+      if (WiFi.status() != WL_CONNECTED && (millis() - last_sleep_wifi_check_ms >= 60000UL)) {
+        last_sleep_wifi_check_ms = millis();
+        ReconnectSavedWifi(8000);
+      }
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
@@ -3496,15 +3546,14 @@ void UpdateDataTask(void* pvParameters) {
     if (WiFi.status() != WL_CONNECTED) {
       Serial.println("WiFi disconnected, reconnecting...");
       consecutive_errors = 0;
+      consecutive_net_errors = 0;
       if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
         g_status_message = "WLAN getrennt...";
         pTraficManager->clearDepartures();
         xSemaphoreGive(dataMutex);
       }
-      WiFi.reconnect();
-      for (int waited = 0; waited < 8000; waited += 250) {
-        if (WiFi.status() == WL_CONNECTED || g_ota_in_progress) break;
-        vTaskDelay(pdMS_TO_TICKS(250));
+      if (!ReconnectSavedWifi(12000)) {
+        vTaskDelay(pdMS_TO_TICKS(5000));
       }
       continue;
     }
@@ -3515,6 +3564,7 @@ void UpdateDataTask(void* pvParameters) {
 
     if (httpCode == HTTP_CODE_OK && payload.length() > 0) {
       consecutive_errors = 0;
+      consecutive_net_errors = 0;
       std::vector<DepartureItem> deps = GetDeparturesFromJson(payload);
       deps = GetFilteredDepartures(deps, cfg.GetLinesFilterAsString());
 
@@ -3530,12 +3580,31 @@ void UpdateDataTask(void* pvParameters) {
       }
     } else if (WiFi.status() == WL_CONNECTED) {
       consecutive_errors++;
+      if (httpCode <= 0) {
+        // Transport/DNS/TLS error while WiFi claims WL_CONNECTED (classic ESP32 zombie link)
+        consecutive_net_errors++;
+      } else {
+        // Real HTTP status from Wiener Linien server (network link itself is fine)
+        consecutive_net_errors = 0;
+      }
+
       if (consecutive_errors >= 2) {
         if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
           g_status_message = "API Fehler (" + String(httpCode) + ")";
           pTraficManager->clearDepartures();
           xSemaphoreGive(dataMutex);
         }
+      }
+
+      // Self-heal zombie Wi-Fi links automatically
+      if (consecutive_net_errors == 2 || consecutive_net_errors == 4) {
+        if (ReconnectSavedWifi(12000)) {
+          continue;  // Retry API immediately on fresh Wi-Fi connection
+        }
+      } else if (consecutive_net_errors >= 6 && !g_ota_in_progress) {
+        Serial.println("Persistent network stack error -> soft rebooting to recover...");
+        vTaskDelay(pdMS_TO_TICKS(300));
+        ESP.restart();
       }
     }
 
@@ -3988,6 +4057,13 @@ void setup() {
   // Create synchronization primitives
   dataMutex = xSemaphoreCreateMutex();
   touchMutex = xSemaphoreCreateMutex();
+
+  // Re-register mDNS whenever Wi-Fi gets a new/renewed IP
+  WiFi.onEvent([](WiFiEvent_t event) {
+    if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+      g_need_mdns_restart = true;
+    }
+  });
 
   // Start always-on LAN settings server + Touch Lab + Web OTA on Core 0
   StartSettingsServer();
