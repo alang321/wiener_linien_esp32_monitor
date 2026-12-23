@@ -835,23 +835,68 @@ public:
     int fh = sp.fontHeight();
     int ty = max(0, (bar_h - fh) / 2 + 1);
     uint16_t dim_c = DimColor565(TFT_TEXT, 78);
+    uint16_t lbl_c = DimColor565(TFT_TEXT, 64);
 
     String cur_s = String(w.temp_c) + "°";
-    String rng_s = String(w.min_c) + "°/" + String(w.max_c) + "°";
-    String rain_s = (w.rain_day > w.rain_6h)
-                      ? ("Regen " + String(w.rain_6h) + "% (" + String(w.rain_day) + "%)")
-                      : ("Regen " + String(w.rain_6h) + "%");
+    String rng_s = String(w.min_c) + "/" + String(w.max_c) + "°";
 
-    int cur_x = ix0 + 23;
+    int cur_x = ix0 + 22;
     sp.setTextColor(TFT_TEXT, TFT_BG);
     sp.drawString(cur_s, cur_x, ty);
     int cur_w = sp.textWidth(cur_s);
 
     sp.setTextColor(dim_c, TFT_BG);
-    sp.drawString("· " + rng_s, cur_x + cur_w + 8, ty);
+    sp.drawString(rng_s, cur_x + cur_w + 6, ty);
 
-    int rain_w = sp.textWidth(rain_s);
-    sp.drawString(rain_s, max(0, tft.width() - px_margin - rain_w), ty);
+    // Right side: pixel umbrella icon + superscript 6h / 24h rain percentages (always shows both)
+    static const char* kUmb[7] = { "...#...", ".#####.", "#######", "...#...", "...#...", ".#.#...", "..#...." };
+    auto drawMicro = [&](const char* txt, int mx, int my, uint16_t col) {
+      static const char* kM6[5] = { "###", "#..", "###", "#.#", "###" };
+      static const char* kM2[5] = { "###", "..#", "###", "#..", "###" };
+      static const char* kM4[5] = { "#.#", "#.#", "###", "..#", "..#" };
+      static const char* kMh[5] = { "#..", "#..", "###", "#.#", "#.#" };
+      int cx = mx;
+      for (const char* p = txt; *p; ++p) {
+        const char** g = nullptr;
+        if (*p == '6') g = kM6;
+        else if (*p == '2') g = kM2;
+        else if (*p == '4') g = kM4;
+        else if (*p == 'h') g = kMh;
+        if (g) {
+          for (int r = 0; r < 5; ++r)
+            for (int c = 0; c < 3; ++c)
+              if (g[r][c] == '#') sp.drawPixel(cx + c, my + r, col);
+        }
+        cx += 4;
+      }
+    };
+
+    String s6 = String(w.rain_6h) + "%";
+    String s24 = String(w.rain_day) + "%";
+    int w6 = sp.textWidth(s6);
+    int w24 = sp.textWidth(s24);
+
+    int x24 = tft.width() - px_margin - w24;
+    int m24_x = x24 - 13;  // "24h" = 11px + 2px gap
+    int x6 = m24_x - 8 - w6;
+    int m6_x = x6 - 9;     // "6h" = 7px + 2px gap
+    int umb_x = m6_x - 18; // umbrella 14px + 4px gap
+
+    for (int r = 0; r < 7; ++r) {
+      for (int c = 0; c < 7; ++c) {
+        if (kUmb[r][c] == '#') {
+          sp.fillRect(umb_x + c * 2, iy0 + r * 2, 2, 2, dim_c);
+        }
+      }
+    }
+    int micro_y = max(1, ty + 2);
+    drawMicro("6h", m6_x, micro_y, lbl_c);
+    sp.setTextColor(TFT_TEXT, TFT_BG);
+    sp.drawString(s6, x6, ty);
+
+    drawMicro("24h", m24_x, micro_y, lbl_c);
+    sp.setTextColor(dim_c, TFT_BG);
+    sp.drawString(s24, x24, ty);
     sp.unloadFont();
 
     MirrorPushSprite(sp, 0, bar_y);
@@ -2068,7 +2113,8 @@ bool FetchViennaWeather(WeatherState& out) {
       int p = constrain((int)(h_prob[i] | 0), 0, 100);
       if (p > rain_6h) rain_6h = p;
     }
-    for (int i = cur_h; i < 24; ++i) {
+    int end_24h = min((int)h_prob.size(), cur_h + 24);
+    for (int i = cur_h; i < end_24h; ++i) {
       int p = constrain((int)(h_prob[i] | 0), 0, 100);
       if (p > rain_day) rain_day = p;
     }
