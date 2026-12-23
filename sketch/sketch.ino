@@ -132,7 +132,7 @@ struct WeatherState {
   int max_c = 0;
   int rain_6h = 0;
   int rain_day = 0;
-  int wmo_code = 0;
+  int sy_code = 5;
 };
 WeatherState g_weather;
 
@@ -821,7 +821,7 @@ public:
   void DrawWeatherBar(const WeatherState& w) {
     if (!show_weather || !w.valid) return;
     String key = String(w.temp_c) + "|" + String(w.min_c) + "|" + String(w.max_c)
-                 + "|" + String(w.rain_6h) + "|" + String(w.rain_day) + "|" + String(w.wmo_code);
+                 + "|" + String(w.rain_6h) + "|" + String(w.rain_day) + "|" + String(w.sy_code);
     if (last_weather_drawn == key) return;
     last_weather_drawn = key;
 
@@ -869,14 +869,15 @@ public:
       "........###.......", ".......###........", "......##..........", ".....#............", ".................."
     };
 
+    // GeoSphere Austria (ZAMG) weather symbol codes (sy: 1..32)
     const char** icon = kCloud;
-    if (w.wmo_code == 0) icon = kSun;
-    else if (w.wmo_code <= 2) icon = kPart;
-    else if (w.wmo_code == 3) icon = kCloud;
-    else if (w.wmo_code == 45 || w.wmo_code == 48) icon = kFog;
-    else if ((w.wmo_code >= 71 && w.wmo_code <= 77) || w.wmo_code == 85 || w.wmo_code == 86) icon = kSnow;
-    else if (w.wmo_code >= 95) icon = kStorm;
-    else if (w.wmo_code >= 51) icon = kRain;
+    if (w.sy_code <= 1) icon = kSun;
+    else if (w.sy_code <= 3) icon = kPart;
+    else if (w.sy_code <= 5) icon = kCloud;
+    else if (w.sy_code <= 7) icon = kFog;
+    else if ((w.sy_code >= 14 && w.sy_code <= 16) || (w.sy_code >= 23 && w.sy_code <= 25)) icon = kSnow;
+    else if (w.sy_code >= 26) icon = kStorm;
+    else icon = kRain;
 
     const int ix0 = px_margin;
     const int iy0 = max(0, (bar_h - 15) / 2);
@@ -2123,75 +2124,155 @@ std::vector<DepartureItem> GetFilteredDepartures(const std::vector<DepartureItem
   return result;
 }
 
+// Convert GeoSphere 1 km ensemble rain quantiles (p10, p50, p90 in mm/h)
+// to % probability of noticeable drizzle/rain (>= 0.20 mm/h), rounded to 5%.
+static int GeoSphereRainProbPct(float p10, float p50, float p90) {
+  constexpr float kThreshMm = 0.20f;
+  if (p50 < p10) p50 = p10;
+  if (p90 < p50) p90 = p50;
+
+  float pct = 0.0f;
+  if (p10 >= kThreshMm) {
+    pct = 90.0f + 10.0f * min(1.0f, (p10 - kThreshMm) / kThreshMm);
+  } else if (p50 >= kThreshMm) {
+    pct = 50.0f + 40.0f * (p50 - kThreshMm) / max(0.001f, p50 - p10);
+  } else if (p90 >= kThreshMm) {
+    pct = 10.0f + 40.0f * (p90 - kThreshMm) / max(0.001f, p90 - p50);
+  } else if (p90 >= 0.10f) {
+    pct = 5.0f;
+  }
+  int rounded = ((int)lroundf(pct / 5.0f)) * 5;
+  return constrain(rounded, 0, 100);
+}
+
 bool FetchViennaWeather(WeatherState& out, float lat, float lon) {
   if (WiFi.status() != WL_CONNECTED) return false;
 
+  // 1) GeoSphere Austria (ZAMG) 1 km deterministic forecast: temp, symbol, fallback rain
   char url_buf[260];
   snprintf(url_buf, sizeof(url_buf),
-           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-           "&current=temperature_2m,weather_code"
-           "&hourly=precipitation_probability"
-           "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
-           "&timezone=Europe%%2FVienna&forecast_days=2",
+           "https://dataset.api.hub.geosphere.at/v1/timeseries/forecast/nwp-v2-1h-1km"
+           "?lat_lon=%.4f,%.4f&parameters=2t,sy,tp",
            lat, lon);
 
   HTTPClient http;
-  http.useHTTP10(true);
-  http.setConnectTimeout(5000);
-  http.setTimeout(7000);
+  http.useHTTP10(false);  // GeoSphere Kong proxy requires HTTP/1.1 and sends Content-Length
+  http.setConnectTimeout(6000);
+  http.setTimeout(10000);
   http.setReuse(false);
   http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
   http.begin(url_buf);
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
+    Serial.printf("GeoSphere NWP HTTP error: %d\n", code);
     http.end();
     return false;
   }
 
-  StaticJsonDocument<384> filter;
-  filter["current"]["time"] = true;
-  filter["current"]["temperature_2m"] = true;
-  filter["current"]["weather_code"] = true;
-  filter["daily"]["temperature_2m_min"] = true;
-  filter["daily"]["temperature_2m_max"] = true;
-  filter["daily"]["precipitation_probability_max"] = true;
-  filter["hourly"]["precipitation_probability"] = true;
+  StaticJsonDocument<512> nwp_filter;
+  nwp_filter["features"][0]["properties"]["parameters"]["2t"]["data"] = true;
+  nwp_filter["features"][0]["properties"]["parameters"]["sy"]["data"] = true;
+  nwp_filter["features"][0]["properties"]["parameters"]["tp"]["data"] = true;
 
-  PsramJsonDocument doc(4096);
-  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  PsramJsonDocument doc(8192);
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(nwp_filter));
   http.end();
-  if (err) return false;
-
-  JsonObject cur = doc["current"];
-  JsonObject daily = doc["daily"];
-  if (!cur.containsKey("temperature_2m") || !daily.containsKey("temperature_2m_min")) return false;
-
-  out.temp_c = (int)lroundf(cur["temperature_2m"] | 0.0f);
-  out.wmo_code = cur["weather_code"] | 0;
-  out.min_c = (int)lroundf(daily["temperature_2m_min"][0] | 0.0f);
-  out.max_c = (int)lroundf(daily["temperature_2m_max"][0] | 0.0f);
-
-  int fallback_rain = constrain((int)(daily["precipitation_probability_max"][0] | 0), 0, 100);
-  int rain_6h = fallback_rain;
-  int rain_day = fallback_rain;
-
-  JsonArray h_prob = doc["hourly"]["precipitation_probability"];
-  String cur_t = cur["time"] | "";
-  int cur_h = (cur_t.length() >= 13) ? cur_t.substring(11, 13).toInt() : -1;
-  if (cur_h >= 0 && cur_h < 24 && (int)h_prob.size() >= 24) {
-    rain_6h = 0;
-    rain_day = 0;
-    int end_6h = min((int)h_prob.size(), cur_h + 6);
-    for (int i = cur_h; i < end_6h; ++i) {
-      int p = constrain((int)(h_prob[i] | 0), 0, 100);
-      if (p > rain_6h) rain_6h = p;
-    }
-    int end_12h = min((int)h_prob.size(), cur_h + 12);
-    for (int i = cur_h; i < end_12h; ++i) {
-      int p = constrain((int)(h_prob[i] | 0), 0, 100);
-      if (p > rain_day) rain_day = p;
-    }
+  if (err) {
+    Serial.printf("GeoSphere NWP JSON error: %s\n", err.c_str());
+    return false;
   }
+
+  JsonObject params = doc["features"][0]["properties"]["parameters"];
+  JsonArray t_arr = params["2t"]["data"];
+  JsonArray sy_arr = params["sy"]["data"];
+  JsonArray tp_arr = params["tp"]["data"];
+  int n = (int)t_arr.size();
+  if (n < 1) return false;
+
+  float t_cur = t_arr[0] | 0.0f;
+  time_t now_epoch = time(nullptr);
+  if (n > 1 && now_epoch > 1700000000) {
+    struct tm tm_utc;
+    gmtime_r(&now_epoch, &tm_utc);
+    float frac = constrain(tm_utc.tm_min / 60.0f, 0.0f, 1.0f);
+    t_cur = t_cur * (1.0f - frac) + (float)(t_arr[1] | t_cur) * frac;
+  }
+  out.temp_c = (int)lroundf(t_cur);
+  out.sy_code = (sy_arr.size() > 0) ? (int)lroundf(sy_arr[0] | 5.0f) : 5;
+
+  float t_min = t_arr[0] | 0.0f;
+  float t_max = t_min;
+  int n24 = min(n, 24);
+  for (int i = 1; i < n24; ++i) {
+    float v = t_arr[i] | t_min;
+    if (v < t_min) t_min = v;
+    if (v > t_max) t_max = v;
+  }
+  out.min_c = (int)lroundf(t_min);
+  out.max_c = (int)lroundf(t_max);
+
+  // Fallback rain % from deterministic tp (indices 1..6 and 1..12 = next 6h / 12h accumulations)
+  int rain_6h = 0;
+  int rain_day = 0;
+  int tpn = (int)tp_arr.size();
+  int tp_start = (tpn > 1) ? 1 : 0;
+  for (int i = tp_start; i < min(tpn, tp_start + 12); ++i) {
+    float mm = tp_arr[i] | 0.0f;
+    int p = (mm >= 0.20f) ? 80 : ((mm >= 0.10f) ? 25 : 0);
+    if (i < tp_start + 6 && p > rain_6h) rain_6h = p;
+    if (p > rain_day) rain_day = p;
+  }
+
+  // 2) GeoSphere Austria 1 km ensemble: true % probability of >= 0.20 mm/h
+  esp_task_wdt_reset();
+  snprintf(url_buf, sizeof(url_buf),
+           "https://dataset.api.hub.geosphere.at/v1/timeseries/forecast/ensemble-v2-1h-1km"
+           "?lat_lon=%.4f,%.4f&parameters=tp_p10,tp_p50,tp_p90",
+           lat, lon);
+
+  HTTPClient ehttp;
+  ehttp.useHTTP10(false);
+  ehttp.setConnectTimeout(6000);
+  ehttp.setTimeout(10000);
+  ehttp.setReuse(false);
+  ehttp.setUserAgent("WienerLinienMonitor-ESP32/1.0");
+  ehttp.begin(url_buf);
+  int ecode = ehttp.GET();
+  if (ecode == HTTP_CODE_OK) {
+    StaticJsonDocument<512> ens_filter;
+    ens_filter["features"][0]["properties"]["parameters"]["tp_p10"]["data"] = true;
+    ens_filter["features"][0]["properties"]["parameters"]["tp_p50"]["data"] = true;
+    ens_filter["features"][0]["properties"]["parameters"]["tp_p90"]["data"] = true;
+
+    PsramJsonDocument edoc(8192);
+    DeserializationError eerr = deserializeJson(edoc, ehttp.getStream(), DeserializationOption::Filter(ens_filter));
+    ehttp.end();
+    if (!eerr) {
+      JsonObject ep = edoc["features"][0]["properties"]["parameters"];
+      JsonArray p10 = ep["tp_p10"]["data"];
+      JsonArray p50 = ep["tp_p50"]["data"];
+      JsonArray p90 = ep["tp_p90"]["data"];
+      int en = min((int)p10.size(), min((int)p50.size(), (int)p90.size()));
+      if (en > 0) {
+        rain_6h = 0;
+        rain_day = 0;
+        int start = (en > 1) ? 1 : 0;  // index 1 = accumulation over current+next hour
+        int end_6h = min(en, start + 6);
+        int end_12h = min(en, start + 12);
+        for (int i = start; i < end_12h; ++i) {
+          int p = GeoSphereRainProbPct(p10[i] | 0.0f, p50[i] | 0.0f, p90[i] | 0.0f);
+          if (i < end_6h && p > rain_6h) rain_6h = p;
+          if (p > rain_day) rain_day = p;
+        }
+      }
+    } else {
+      Serial.printf("GeoSphere Ensemble JSON error: %s\n", eerr.c_str());
+    }
+  } else {
+    Serial.printf("GeoSphere Ensemble HTTP error: %d\n", ecode);
+    ehttp.end();
+  }
+
   out.rain_6h = rain_6h;
   out.rain_day = rain_day;
   out.valid = true;
@@ -2735,7 +2816,7 @@ String BuildSettingsPage() {
   h += "<details class='sec'><summary>Wetter &amp; Standort</summary><div class='pad'>"
        "<div class='split'>"
        "<div><div style='font-size:.9rem;font-weight:500;'>Wetterleiste anzeigen</div>"
-       "<div class='muted'>Temperatur, Min/Max &amp; Regen 6h/12h</div></div>"
+       "<div class='muted'>GeoSphere Austria 1 km &middot; Temp, Min/Max &amp; Regen 6h/12h</div></div>"
        "<label class='sw'>"
        "<input type='checkbox' name='weather_enabled' value='1'" + String(cfg.GetWeatherEnabled() ? " checked" : "") + ">"
        "<span></span></label></div>"
@@ -4305,8 +4386,8 @@ void UpdateDataTask(void* pvParameters) {
           g_weather = ws;
           xSemaphoreGive(dataMutex);
         }
-        Serial.printf("Vienna weather: %dC (%d/%dC), rain 6h %d%% / day %d%%, wmo %d\n",
-                      ws.temp_c, ws.min_c, ws.max_c, ws.rain_6h, ws.rain_day, ws.wmo_code);
+        Serial.printf("Vienna weather (GeoSphere 1km): %dC (%d/%dC), rain 6h %d%% / 12h %d%%, sy %d\n",
+                      ws.temp_c, ws.min_c, ws.max_c, ws.rain_6h, ws.rain_day, ws.sy_code);
       }
       esp_task_wdt_reset();
     }
