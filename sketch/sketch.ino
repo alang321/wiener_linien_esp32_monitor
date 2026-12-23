@@ -2294,9 +2294,6 @@ static const char* kCommonCss =
   ".wl-live{font-size:.64rem;font-weight:600;color:rgba(255,255,255,.82);letter-spacing:.03em;}"
   ".live-dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:#ffe07d;margin-right:5px;box-shadow:0 0 6px #ffb414;vertical-align:1px;}"
   ".live-dot.off{background:rgba(255,255,255,.35);box-shadow:none;}"
-  ".wl-plate{margin:0 11px;background:linear-gradient(180deg,#d8d4ca 0%,#eae6dd 26%,#e3dfd5 100%);color:#16181d;border-radius:0 0 5px 5px;padding:5px 10px 6px;display:flex;justify-content:space-between;align-items:baseline;gap:8px;box-shadow:0 6px 14px rgba(0,0,0,.38),inset 0 4px 6px -3px rgba(0,0,0,.3);}"
-  ".wl-plate-name{font-size:.8rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
-  ".wl-plate-id{font-size:.66rem;color:#525761;font-variant-numeric:tabular-nums;flex:none;}"
   ".sec{background:var(--surface);border:1px solid var(--line);border-radius:11px;margin-bottom:12px;overflow:hidden;}"
   ".pad{padding:14px 16px;}"
   ".sec-h{font-size:.74rem;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px;}"
@@ -2499,11 +2496,7 @@ String BuildSettingsPage() {
        "<span class='wl-screw'></span>"
        "<span class='wl-live'><span class='live-dot' id='live-dot'></span><span id='live-lbl'>Live</span></span>"
        "<span class='wl-screw'></span>"
-       "</div></div>"
-       "<div class='wl-plate'>"
-       "<span class='wl-plate-name' id='wl-plate-stops'>Wiener Linien</span>"
-       "<span class='wl-plate-id' id='wl-plate-id'>Wien</span>"
-       "</div></div>";
+       "</div></div></div>";
 
   h += "<form method='POST' action='/save' id='cfg-form'>";
 
@@ -2679,13 +2672,6 @@ String BuildSettingsPage() {
        "function renderSelected(){"
        " const box=document.getElementById('selected-stops');"
        " const cnt=document.getElementById('row-cnt');if(cnt)cnt.textContent=selectedRbls.length+' / 4';"
-       " const ps=document.getElementById('wl-plate-stops'),pid=document.getElementById('wl-plate-id');"
-       " if(ps){"
-       "  const names=[];let firstRbl='';"
-       "  selectedRbls.forEach(tok=>{const p=splitTok(tok);if(!firstRbl&&p.rbl)firstRbl=p.rbl;const rec=stopsMap.get(p.rbl+':'+p.line)||stopsMap.get(p.rbl);if(rec&&rec[1]&&!names.includes(rec[1]))names.push(rec[1]);});"
-       "  ps.textContent=names.length?names.join(' \\u00b7 '):'Wiener Linien';"
-       "  if(pid)pid.textContent=firstRbl||'Wien';"
-       " }"
        " const sq=document.getElementById('stop-q');"
        " if(sq){const full=selectedRbls.length>=4;sq.disabled=full;sq.placeholder=full?'Maximal 4 Linien gew\\u00e4hlt':'Haltestelle, Linie oder Stop-ID suchen...';if(full){sq.value='';document.getElementById('stop-res').style.display='none';}}"
        " if(!selectedRbls.length){box.innerHTML='<div class=\"muted\">Noch keine Linie gew\\u00e4hlt.</div>';return;}"
