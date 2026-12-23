@@ -2311,7 +2311,7 @@ String BuildSettingsPage() {
        "<span class='muted' id='row-cnt'>0 / 4</span></div>"
        "<input type='hidden' name='count' value='4'>"
        "<div id='selected-stops' style='margin-bottom:10px;'></div>"
-       "<input type='search' id='stop-q' placeholder='Haltestelle, Linie oder Richtung suchen...' autocomplete='off'>"
+       "<input type='search' id='stop-q' placeholder='Haltestelle, Linie oder Stop-ID suchen...' autocomplete='off'>"
        "<div id='stop-res' class='res-box'></div>"
        "<input type='hidden' name='rbl' id='rbl-hidden' value='" + HtmlEscape(cfg.GetLinesRblAsString()) + "'>"
        "</div>";
@@ -2437,7 +2437,7 @@ String BuildSettingsPage() {
 
   // Clean JS: station search, selected chips, instant display/brightness, Wi-Fi scan
   h += "<script>"
-       "let stopsDb=null,stopsMap=new Map(),selectedRbls=[],brTimer=null;"
+       "let stopsDb=null,stopsMap=new Map(),selectedRbls=[],brTimer=null,probeTimer=null;"
        "const EYE_SHOW='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z\"/><circle cx=\"12\" cy=\"12\" r=\"3\"/></svg>';"
        "const EYE_HIDE='<svg width=\"18\" height=\"18\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.8 21.8 0 0 1 5.06-5.94\"/><path d=\"M9.9 4.24A10.94 10.94 0 0 1 12 5c7 0 11 7 11 7a21.8 21.8 0 0 1-3.17 4.49\"/><line x1=\"1\" y1=\"1\" x2=\"23\" y2=\"23\"/></svg>';"
        "document.querySelectorAll('.pw-eye').forEach(b=>b.innerHTML=EYE_SHOW);"
@@ -2465,7 +2465,7 @@ String BuildSettingsPage() {
        " const box=document.getElementById('selected-stops');"
        " const cnt=document.getElementById('row-cnt');if(cnt)cnt.textContent=selectedRbls.length+' / 4';"
        " const sq=document.getElementById('stop-q');"
-       " if(sq){const full=selectedRbls.length>=4;sq.disabled=full;sq.placeholder=full?'Maximal 4 Linien gew\\u00e4hlt':'Haltestelle, Linie oder Richtung suchen...';if(full){sq.value='';document.getElementById('stop-res').style.display='none';}}"
+       " if(sq){const full=selectedRbls.length>=4;sq.disabled=full;sq.placeholder=full?'Maximal 4 Linien gew\\u00e4hlt':'Haltestelle, Linie oder Stop-ID suchen...';if(full){sq.value='';document.getElementById('stop-res').style.display='none';}}"
        " if(!selectedRbls.length){box.innerHTML='<div class=\"muted\">Noch keine Linie gew\\u00e4hlt.</div>';return;}"
        " box.innerHTML='';"
        " selectedRbls.forEach((tok,idx)=>{"
@@ -2519,11 +2519,62 @@ String BuildSettingsPage() {
        "   if(!stopsMap.has(String(rec[0])))stopsMap.set(String(rec[0]),rec);"
        "  });"
        "  renderSelected();"
+       "  const missing=[...new Set(selectedRbls.map(t=>splitTok(t)).filter(p=>p.rbl&&!stopsMap.has(p.rbl+':'+p.line)&&!stopsMap.has(p.rbl)).map(p=>p.rbl))];"
+       "  for(const rid of missing){"
+       "   try{"
+       "    const pr=await fetch('/api/probe?stopId='+encodeURIComponent(rid));"
+       "    const recs=await pr.json();"
+       "    if(Array.isArray(recs)&&recs.length){"
+       "     recs.forEach(rec=>{stopsMap.set(rec[0]+':'+rec[2],rec);if(!stopsMap.has(String(rec[0])))stopsMap.set(String(rec[0]),rec);});"
+       "     renderSelected();"
+       "    }"
+       "   }catch(e){}"
+       "  }"
        " }catch(e){}"
        "}"
+       "function makeResItem(rec,isLive){"
+       " const el=document.createElement('div');el.className='res-item';"
+       " const topRow=document.createElement('div');topRow.className='stop-meta';topRow.style.marginTop='0';"
+       " topRow.appendChild(makeBadge(rec[2]));"
+       " const nm=document.createElement('span');nm.className='stop-name';nm.style.color='var(--ink)';nm.textContent=rec[1];topRow.appendChild(nm);"
+       " if(isLive){const lv=document.createElement('span');lv.className='val-tag';lv.style.marginLeft='auto';lv.style.fontSize='.7rem';lv.textContent='live';topRow.appendChild(lv);}"
+       " el.appendChild(topRow);"
+       " if(rec[3]){const dir=document.createElement('div');dir.className='stop-meta';dir.textContent='\\u2192 '+rec[3];el.appendChild(dir);}"
+       " el.onclick=()=>{"
+       "  if(selectedRbls.length>=4)return;"
+       "  const id=rec[0]+':'+rec[2];"
+       "  if(!selectedRbls.some(t=>{const x=splitTok(t);return x.rbl===String(rec[0])&&x.line===String(rec[2]);}))selectedRbls.push(id);"
+       "  syncRblInputs();renderSelected();"
+       "  document.getElementById('stop-q').value='';document.getElementById('stop-res').style.display='none';"
+       " };"
+       " return el;"
+       "}"
+       "async function probeStop(id,res){"
+       " res.innerHTML='<div class=\"res-item muted\">Suche Stop-ID '+escH(id)+' live bei Wiener Linien...</div>';"
+       " res.style.display='block';"
+       " try{"
+       "  const r=await fetch('/api/probe?stopId='+encodeURIComponent(id));"
+       "  const recs=await r.json();"
+       "  if(document.getElementById('stop-q').value.trim()!==id)return;"
+       "  res.innerHTML='';"
+       "  if(!Array.isArray(recs)||!recs.length){"
+       "   res.innerHTML='<div class=\"res-item muted\">Stop-ID '+escH(id)+' nicht gefunden (oder derzeit kein Betrieb)</div>';"
+       "   return;"
+       "  }"
+       "  recs.forEach(rec=>{"
+       "   stopsMap.set(rec[0]+':'+rec[2],rec);"
+       "   if(!stopsMap.has(String(rec[0])))stopsMap.set(String(rec[0]),rec);"
+       "   res.appendChild(makeResItem(rec,true));"
+       "  });"
+       " }catch(e){"
+       "  res.innerHTML='<div class=\"res-item muted\">Live-Abfrage fehlgeschlagen</div>';"
+       " }"
+       "}"
        "document.getElementById('stop-q').addEventListener('input',function(){"
-       " const q=norm(this.value).trim(),res=document.getElementById('stop-res');"
+       " clearTimeout(probeTimer);"
+       " const raw=this.value.trim(),q=norm(raw),res=document.getElementById('stop-res');"
        " if(!q||!stopsDb){res.style.display='none';res.innerHTML='';return;}"
+       " const isStopId=/^\\d{3,5}$/.test(raw);"
        " const toks=q.split(/\\s+/);"
        " const hits=[];"
        " for(let i=0;i<stopsDb.length;i++){"
@@ -2539,23 +2590,23 @@ String BuildSettingsPage() {
        " hits.sort((a,b)=>b[0]-a[0]);"
        " const top=hits.slice(0,18);"
        " res.innerHTML='';"
-       " if(!top.length){res.innerHTML='<div class=\"res-item muted\">Keine Linie gefunden</div>';res.style.display='block';return;}"
-       " top.forEach(([,rec])=>{"
-       "  const el=document.createElement('div');el.className='res-item';"
-       "  const topRow=document.createElement('div');topRow.className='stop-meta';topRow.style.marginTop='0';"
-       "  topRow.appendChild(makeBadge(rec[2]));"
-       "  const nm=document.createElement('span');nm.className='stop-name';nm.style.color='var(--ink)';nm.textContent=rec[1];topRow.appendChild(nm);"
-       "  el.appendChild(topRow);"
-       "  if(rec[3]){const dir=document.createElement('div');dir.className='stop-meta';dir.textContent='\\u2192 '+rec[3];el.appendChild(dir);}"
-       "  el.onclick=()=>{"
-       "   if(selectedRbls.length>=4)return;"
-       "   const id=rec[0]+':'+rec[2];"
-       "   if(!selectedRbls.some(t=>{const x=splitTok(t);return x.rbl===String(rec[0])&&x.line===String(rec[2]);}))selectedRbls.push(id);"
-       "   syncRblInputs();renderSelected();"
-       "   document.getElementById('stop-q').value='';res.style.display='none';"
-       "  };"
-       "  res.appendChild(el);"
-       " });"
+       " if(!top.length){"
+       "  if(isStopId){"
+       "   res.innerHTML='<div class=\"res-item muted\">Suche Stop-ID '+escH(raw)+' live bei Wiener Linien...</div>';"
+       "   res.style.display='block';"
+       "   probeTimer=setTimeout(()=>probeStop(raw,res),350);"
+       "   return;"
+       "  }"
+       "  res.innerHTML='<div class=\"res-item muted\">Keine Linie gefunden (Tipp: 3-5-stellige Stop-ID eingeben)</div>';"
+       "  res.style.display='block';return;"
+       " }"
+       " top.forEach(([,rec])=>res.appendChild(makeResItem(rec,false)));"
+       " if(isStopId){"
+       "  const lv=document.createElement('div');lv.className='res-item muted';"
+       "  lv.textContent='Live bei Wiener Linien pr\\u00fcfen (Stop-ID '+raw+')';"
+       "  lv.onclick=()=>probeStop(raw,res);"
+       "  res.appendChild(lv);"
+       " }"
        " res.style.display='block';"
        "});"
        "document.getElementById('rbl-manual').addEventListener('input',function(){"
@@ -3116,6 +3167,76 @@ void StartSettingsServer() {
   // Clickable Wi-Fi 2.4 GHz network scanner
   settingsServer.on("/api/scan", HTTP_GET, []() {
     settingsServer.send(200, "application/json", BuildWifiScanJson());
+  });
+
+  // Live Wiener Linien stopId probe (eternal fallback for brand-new stops/lines not in stops_data.h)
+  settingsServer.on("/api/probe", HTTP_GET, []() {
+    int sid = settingsServer.arg("stopId").toInt();
+    if (sid <= 0 || sid >= 999999 || WiFi.status() != WL_CONNECTED) {
+      settingsServer.send(400, "application/json", "[]");
+      return;
+    }
+
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setConnectTimeout(5000);
+    http.setTimeout(7000);
+    http.setReuse(false);
+    http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
+    String url = "https://www.wienerlinien.at/ogd_realtime/monitor?stopId=" + String(sid);
+    http.begin(url);
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+      http.end();
+      settingsServer.send(200, "application/json", "[]");
+      return;
+    }
+
+    StaticJsonDocument<512> filter;
+    filter["data"]["monitors"][0]["locationStop"]["properties"]["title"] = true;
+    filter["data"]["monitors"][0]["locationStop"]["properties"]["attributes"]["rbl"] = true;
+    filter["data"]["monitors"][0]["lines"][0]["name"] = true;
+    filter["data"]["monitors"][0]["lines"][0]["towards"] = true;
+
+    PsramJsonDocument root(16384);
+    DeserializationError err = deserializeJson(
+      root, http.getStream(), DeserializationOption::Filter(filter), DeserializationOption::NestingLimit(32));
+    http.end();
+
+    if (err) {
+      settingsServer.send(200, "application/json", "[]");
+      return;
+    }
+
+    StaticJsonDocument<2048> out_doc;
+    JsonArray arr = out_doc.to<JsonArray>();
+    std::vector<String> seen;
+
+    for (const auto& m : root["data"]["monitors"].as<JsonArray>()) {
+      int rbl = m["locationStop"]["properties"]["attributes"]["rbl"] | sid;
+      String title = m["locationStop"]["properties"]["title"] | "";
+      title.trim();
+      for (const auto& l : m["lines"].as<JsonArray>()) {
+        String lname = l["name"] | "";
+        lname.trim();
+        if (lname.isEmpty()) continue;
+        String key = String(rbl) + ":" + lname;
+        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+        seen.push_back(key);
+
+        String tw = FixJsonMistake(l["towards"] | "");
+        tw.replace(WL_UBAHN_UTF8, "U");
+        JsonArray tup = arr.createNestedArray();
+        tup.add(rbl);
+        tup.add(title.isEmpty() ? ("Stop " + String(rbl)) : title);
+        tup.add(lname);
+        tup.add(tw);
+      }
+    }
+
+    String out;
+    serializeJson(out_doc, out);
+    settingsServer.send(200, "application/json", out);
   });
 
   // Live Touch Lab diagnostics JSON
