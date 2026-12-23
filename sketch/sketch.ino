@@ -23,6 +23,7 @@
 #include <WiFi.h>       // bundled with esp32:esp32 core
 #include <Wire.h>
 #include "stops_data.h"
+#include "vienna_map.h"
 #include "wl_fonts.h"
 
 //#define DEBUG_SERIAL_WIEN_MONITOR 0
@@ -248,6 +249,9 @@ struct Config {
       sunset_brightness(25),
       font_style("led"),
       weather_enabled(true),
+      weather_lat(48.1912f),
+      weather_lon(16.4015f),
+      weather_label("3. Landstraße"),
       ubahn_badge(true),
       touch_mode("off"),
       touch_threshold(1200),
@@ -270,6 +274,9 @@ struct Config {
            && sunset_brightness == o.sunset_brightness
            && font_style == o.font_style
            && weather_enabled == o.weather_enabled
+           && fabsf(weather_lat - o.weather_lat) < 0.0001f
+           && fabsf(weather_lon - o.weather_lon) < 0.0001f
+           && weather_label == o.weather_label
            && ubahn_badge == o.ubahn_badge
            && touch_mode == o.touch_mode
            && touch_threshold == o.touch_threshold
@@ -346,6 +353,19 @@ struct Config {
   void SetWeatherEnabled(bool e) { weather_enabled = e; }
   bool GetWeatherEnabled() const { return weather_enabled; }
 
+  void SetWeatherCoords(float lat, float lon, const String& lbl) {
+    if (lat >= 48.05f && lat <= 48.40f && lon >= 16.10f && lon <= 16.65f) {
+      weather_lat = lat;
+      weather_lon = lon;
+    }
+    if (lbl.length() > 0 && lbl.length() <= 48) {
+      weather_label = lbl;
+    }
+  }
+  float GetWeatherLat() const { return weather_lat; }
+  float GetWeatherLon() const { return weather_lon; }
+  const String& GetWeatherLabel() const { return weather_label; }
+
   void SetUbahnBadge(bool e) { ubahn_badge = e; }
   bool GetUbahnBadge() const { return ubahn_badge; }
 
@@ -393,6 +413,9 @@ private:
   int sunset_brightness;
   String font_style;
   bool weather_enabled;
+  float weather_lat;
+  float weather_lon;
+  String weather_label;
   bool ubahn_badge;
   String touch_mode;
   int touch_threshold;
@@ -419,6 +442,9 @@ struct ConfigFileHandler {
     json["sunset_brightness"] = cfg.GetSunsetBrightness();
     json["font_style"] = cfg.GetFontStyle();
     json["weather_enabled"] = cfg.GetWeatherEnabled();
+    json["weather_lat"] = cfg.GetWeatherLat();
+    json["weather_lon"] = cfg.GetWeatherLon();
+    json["weather_label"] = cfg.GetWeatherLabel();
     json["ubahn_badge"] = cfg.GetUbahnBadge();
     json["touch_mode"] = cfg.GetTouchMode();
     json["touch_threshold"] = cfg.GetTouchThreshold();
@@ -458,6 +484,9 @@ struct ConfigFileHandler {
             cfg.SetSunsetBrightness(json["sunset_brightness"] | 25);
             cfg.SetFontStyle(json["font_style"] | "led");
             cfg.SetWeatherEnabled(json["weather_enabled"] | true);
+            cfg.SetWeatherCoords(json["weather_lat"] | 48.1912f,
+                                 json["weather_lon"] | 16.4015f,
+                                 String(json["weather_label"] | "3. Landstraße"));
             cfg.SetUbahnBadge(json["ubahn_badge"] | true);
             cfg.SetTouchMode(json["touch_mode"] | "off");
             cfg.SetTouchThreshold(json["touch_threshold"] | 1200);
@@ -2094,8 +2123,17 @@ std::vector<DepartureItem> GetFilteredDepartures(const std::vector<DepartureItem
   return result;
 }
 
-bool FetchViennaWeather(WeatherState& out) {
+bool FetchViennaWeather(WeatherState& out, float lat, float lon) {
   if (WiFi.status() != WL_CONNECTED) return false;
+
+  char url_buf[260];
+  snprintf(url_buf, sizeof(url_buf),
+           "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+           "&current=temperature_2m,weather_code"
+           "&hourly=precipitation_probability"
+           "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
+           "&timezone=Europe%%2FVienna&forecast_days=2",
+           lat, lon);
 
   HTTPClient http;
   http.useHTTP10(true);
@@ -2103,11 +2141,7 @@ bool FetchViennaWeather(WeatherState& out) {
   http.setTimeout(7000);
   http.setReuse(false);
   http.setUserAgent("WienerLinienMonitor-ESP32/1.0");
-  http.begin("https://api.open-meteo.com/v1/forecast?latitude=48.2082&longitude=16.3738"
-             "&current=temperature_2m,weather_code"
-             "&hourly=precipitation_probability"
-             "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
-             "&timezone=Europe%2FVienna&forecast_days=2");
+  http.begin(url_buf);
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     http.end();
@@ -2469,6 +2503,13 @@ static const char* kCommonCss =
   ".bar-fg{height:100%;background:var(--amber);transition:width .12s;}"
   ".val-tag{font-size:.8rem;color:var(--amber);font-weight:500;font-variant-numeric:tabular-nums;}"
   ".muted{font-size:.8rem;color:var(--muted);}"
+  ".vmap-wrap{margin-top:10px;border-radius:9px;background:#13161d;border:1px solid var(--line);padding:6px;user-select:none;-webkit-user-select:none;}"
+  ".vmap-wrap svg{display:block;width:100%;height:auto;cursor:crosshair;touch-action:none;}"
+  ".vm-dist path{fill:#1a1e27;stroke:#2f3545;stroke-width:.9;transition:fill .12s;}"
+  ".vm-dist path.vm-c{fill:#202532;}"
+  ".vm-dist path:hover{fill:#252c3b;}"
+  ".vm-dist path.sel{fill:#2a2622;stroke:#ffb414;stroke-width:1.1;}"
+  ".vmap-info{display:flex;justify-content:space-between;align-items:baseline;margin-top:7px;font-size:.8rem;}"
   "a.back{font-size:.85rem;color:var(--muted);text-decoration:none;}a.back:hover{color:var(--ink);}"
   "</style>";
 
@@ -2585,7 +2626,7 @@ String BuildSettingsPage() {
   String time_str = GetFormattedTime();
 
   String h;
-  h.reserve(16500);
+  h.reserve(24500);
   h += "<!DOCTYPE html><html><head><meta charset='utf-8'>"
        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
        "<title>Wiener Linien</title>";
@@ -2684,6 +2725,31 @@ String BuildSettingsPage() {
        + "' style='width:68px;padding:5px 8px;text-align:center;'>"
        "</div></div></div>";
 
+  // Collapsible: Wetter & Standort (interactive schematic map of Vienna)
+  char lat_s[16], lon_s[16];
+  snprintf(lat_s, sizeof(lat_s), "%.4f", cfg.GetWeatherLat());
+  snprintf(lon_s, sizeof(lon_s), "%.4f", cfg.GetWeatherLon());
+  h += "<details class='sec'><summary>Wetter &amp; Standort</summary><div class='pad'>"
+       "<div class='split'>"
+       "<div><div style='font-size:.9rem;font-weight:500;'>Wetterleiste anzeigen</div>"
+       "<div class='muted'>Temperatur, Min/Max &amp; Regen 6h/12h</div></div>"
+       "<label class='sw'>"
+       "<input type='checkbox' name='weather_enabled' value='1'" + String(cfg.GetWeatherEnabled() ? " checked" : "") + ">"
+       "<span></span></label></div>"
+       "<div class='div-line'></div>"
+       "<div class='muted'>Standort in Wien antippen (f&uuml;r lokale Wetterdaten):</div>"
+       "<div class='vmap-wrap'>";
+  h += FPSTR(kViennaMapSvg);
+  h += "</div>"
+       "<div class='vmap-info'>"
+       "<span id='vmap-lbl' style='font-weight:500;color:var(--ink);'>" + HtmlEscape(cfg.GetWeatherLabel()) + "</span>"
+       "<span id='vmap-xy' class='muted' style='font-variant-numeric:tabular-nums;'>" + String(lat_s) + ", " + String(lon_s) + "</span>"
+       "</div>"
+       "<input type='hidden' name='weather_lat' id='w-lat' value='" + String(lat_s) + "'>"
+       "<input type='hidden' name='weather_lon' id='w-lon' value='" + String(lon_s) + "'>"
+       "<input type='hidden' name='weather_label' id='w-lbl' value='" + HtmlEscape(cfg.GetWeatherLabel()) + "'>"
+       "</div></details>";
+
   // Collapsible: Anzeige
   h += "<details class='sec'><summary>Anzeige</summary><div class='pad'>"
        "<div class='row'><div>"
@@ -2701,12 +2767,6 @@ String BuildSettingsPage() {
        "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FFB414'\">Bernstein</button>"
        "<button type='button' class='btn-sec' style='width:auto;padding:6px 8px;font-size:.75rem;' onclick=\"document.getElementById('col-in').value='#FF9500'\">Warm</button>"
        "</div>"
-       "<div class='split' style='margin-top:12px;'>"
-       "<div><div style='font-size:.9rem;font-weight:500;'>Wetterleiste (Wien)</div>"
-       "<div class='muted'>Aktuell, Tages-Min/Max &amp; Regen %</div></div>"
-       "<label class='sw'>"
-       "<input type='checkbox' name='weather_enabled' value='1'" + String(cfg.GetWeatherEnabled() ? " checked" : "") + ">"
-       "<span></span></label></div>"
        "<div class='split' style='margin-top:12px;'>"
        "<div><div style='font-size:.9rem;font-weight:500;'>U-Bahn-Symbol</div>"
        "<div class='muted'>Quadrat-Badge statt normalem Text</div></div>"
@@ -3047,6 +3107,42 @@ String BuildSettingsPage() {
        " }catch(e){box.innerHTML='<div class=\"muted\" style=\"margin-top:8px;\">Scan fehlgeschlagen.</div>';}"
        " btn.disabled=false;btn.textContent='Erneut suchen';"
        "}"
+       "(function initVMap(){"
+       " const svg=document.getElementById('vmap'),pin=document.getElementById('vm-pin');"
+       " if(!svg||!pin)return;"
+       " const MIN_LO=16.181830,MAX_LA=48.322667,PAD=8,COS=0.666426,SC=1304.5431;"
+       " const latIn=document.getElementById('w-lat'),lonIn=document.getElementById('w-lon'),lblIn=document.getElementById('w-lbl');"
+       " const lblEl=document.getElementById('vmap-lbl'),xyEl=document.getElementById('vmap-xy');"
+       " function placePin(la,lo,distEl){"
+       "  const sx=PAD+(lo-MIN_LO)*COS*SC,sy=PAD+(MAX_LA-la)*SC;"
+       "  pin.setAttribute('transform','translate('+sx.toFixed(1)+','+sy.toFixed(1)+')');"
+       "  svg.querySelectorAll('.vm-dist path.sel').forEach(p=>p.classList.remove('sel'));"
+       "  if(distEl){"
+       "   distEl.classList.add('sel');"
+       "   const txt=distEl.dataset.b+'. '+distEl.dataset.n;"
+       "   lblIn.value=txt;lblEl.textContent=txt;"
+       "  }"
+       "  latIn.value=la.toFixed(4);lonIn.value=lo.toFixed(4);"
+       "  xyEl.textContent=la.toFixed(4)+', '+lo.toFixed(4);"
+       " }"
+       " function pickAt(ev){"
+       "  const r=svg.getBoundingClientRect();"
+       "  const sx=(ev.clientX-r.left)*360/r.width,sy=(ev.clientY-r.top)*283/r.height;"
+       "  const el=document.elementFromPoint(ev.clientX,ev.clientY);"
+       "  const dist=(el&&el.dataset&&el.dataset.b)?el:null;"
+       "  if(!dist)return;"
+       "  const lo=MIN_LO+(sx-PAD)/(COS*SC),la=MAX_LA-(sy-PAD)/SC;"
+       "  placePin(la,lo,dist);"
+       " }"
+       " let dragging=false;"
+       " svg.addEventListener('pointerdown',e=>{dragging=true;pickAt(e);});"
+       " svg.addEventListener('pointermove',e=>{if(dragging)pickAt(e);});"
+       " window.addEventListener('pointerup',()=>{dragging=false;});"
+       " const initLa=parseFloat(latIn.value)||48.1912,initLo=parseFloat(lonIn.value)||16.4015;"
+       " const curB=(lblIn.value||'').split('.')[0].trim();"
+       " const curEl=curB?svg.querySelector('.vm-dist path[data-b=\"'+curB+'\"]'):null;"
+       " placePin(initLa,initLo,curEl);"
+       "})();"
        "updateSky();loadStops();refreshStatus();refreshBoard();setInterval(refreshStatus,5000);setInterval(refreshBoard,1500);document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshBoard();});"
        "</script></body></html>";
   return h;
@@ -3712,6 +3808,11 @@ void StartSettingsServer() {
     if (settingsServer.hasArg("sunset_brightness")) new_config.SetSunsetBrightness(settingsServer.arg("sunset_brightness").toInt());
     if (settingsServer.hasArg("font_style")) new_config.SetFontStyle(settingsServer.arg("font_style"));
     new_config.SetWeatherEnabled(settingsServer.hasArg("weather_enabled"));
+    if (settingsServer.hasArg("weather_lat") && settingsServer.hasArg("weather_lon")) {
+      new_config.SetWeatherCoords(settingsServer.arg("weather_lat").toFloat(),
+                                  settingsServer.arg("weather_lon").toFloat(),
+                                  settingsServer.arg("weather_label"));
+    }
     new_config.SetUbahnBadge(settingsServer.hasArg("ubahn_badge"));
     if (settingsServer.hasArg("touch_mode")) new_config.SetTouchMode(settingsServer.arg("touch_mode"));
     if (settingsServer.hasArg("touch_threshold")) new_config.SetTouchThreshold(settingsServer.arg("touch_threshold").toInt());
@@ -3765,7 +3866,10 @@ void StartSettingsServer() {
       if (visual_changed) {
         g_apply_display_config = true;
       }
-      if (new_config.GetWeatherEnabled() && !g_weather.valid) {
+      bool weather_loc_changed =
+        (fabsf(old_config.GetWeatherLat() - new_config.GetWeatherLat()) > 0.0005f)
+        || (fabsf(old_config.GetWeatherLon() - new_config.GetWeatherLon()) > 0.0005f);
+      if (new_config.GetWeatherEnabled() && (!g_weather.valid || weather_loc_changed)) {
         g_force_weather_fetch = true;
         g_force_immediate_fetch = true;
       }
@@ -4123,11 +4227,14 @@ void UpdateDataTask(void* pvParameters) {
     String rbl_csv, filter_csv;
     bool weather_on = false;
     bool weather_valid = false;
+    float weather_lat = 48.1912f, weather_lon = 16.4015f;
     if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
       const Config& cfg = global_settings.GetConfig();
       rbl_csv = cfg.GetLinesRblAsString();
       filter_csv = cfg.GetLinesFilterAsString();
       weather_on = cfg.GetWeatherEnabled();
+      weather_lat = cfg.GetWeatherLat();
+      weather_lon = cfg.GetWeatherLon();
       weather_valid = g_weather.valid;
       xSemaphoreGive(dataMutex);
     }
@@ -4139,7 +4246,7 @@ void UpdateDataTask(void* pvParameters) {
       weather_ever_tried = true;
       last_weather_fetch_ms = millis();
       WeatherState ws;
-      if (FetchViennaWeather(ws)) {
+      if (FetchViennaWeather(ws, weather_lat, weather_lon)) {
         if (xSemaphoreTake(dataMutex, portMAX_DELAY) == pdTRUE) {
           g_weather = ws;
           xSemaphoreGive(dataMutex);
