@@ -1739,6 +1739,7 @@ public:
   }
 
   void drawStatusScreen(const String& msg) {
+    const bool smooth = global_settings.GetConfig().UseSmoothFont();
     String time_str = GetFormattedTime();
     String footer = GetHostname() + ".local" + (time_str.length() ? (" · " + time_str) : "");
     bool full_redraw = (!showing_status || last_status_drawn != msg || g_need_full_redraw);
@@ -1747,7 +1748,7 @@ public:
       TFT_eSprite sp(&tft);
       sp.createSprite(tft.width(), 40);
       sp.fillSprite(TFT_BG);
-      sp.loadFont(wl_font_22);
+      sp.loadFont(smooth ? wl_smooth_22 : wl_font_22);
       sp.setTextColor(TFT_TEXT, TFT_BG);
       sp.setTextDatum(MC_DATUM);
       sp.drawString(msg, tft.width() / 2, 20);
@@ -1763,7 +1764,7 @@ public:
       TFT_eSprite sp(&tft);
       sp.createSprite(tft.width(), 24);
       sp.fillSprite(TFT_BG);
-      sp.loadFont(wl_font_16);
+      sp.loadFont(smooth ? wl_smooth_16 : wl_font_16);
       sp.setTextColor(DimColor565(TFT_TEXT, 65), TFT_BG);
       sp.setTextDatum(MC_DATUM);
       sp.drawString(footer, tft.width() / 2, 12);
