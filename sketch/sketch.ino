@@ -252,6 +252,7 @@ struct Config {
       weather_lat(48.1912f),
       weather_lon(16.4015f),
       weather_label("3. Landstraße"),
+      weather_divider(true),
       ubahn_badge(true),
       touch_mode("off"),
       touch_threshold(1200),
@@ -277,6 +278,7 @@ struct Config {
            && fabsf(weather_lat - o.weather_lat) < 0.0001f
            && fabsf(weather_lon - o.weather_lon) < 0.0001f
            && weather_label == o.weather_label
+           && weather_divider == o.weather_divider
            && ubahn_badge == o.ubahn_badge
            && touch_mode == o.touch_mode
            && touch_threshold == o.touch_threshold
@@ -366,6 +368,9 @@ struct Config {
   float GetWeatherLon() const { return weather_lon; }
   const String& GetWeatherLabel() const { return weather_label; }
 
+  void SetWeatherDivider(bool e) { weather_divider = e; }
+  bool GetWeatherDivider() const { return weather_divider; }
+
   void SetUbahnBadge(bool e) { ubahn_badge = e; }
   bool GetUbahnBadge() const { return ubahn_badge; }
 
@@ -416,6 +421,7 @@ private:
   float weather_lat;
   float weather_lon;
   String weather_label;
+  bool weather_divider;
   bool ubahn_badge;
   String touch_mode;
   int touch_threshold;
@@ -445,6 +451,7 @@ struct ConfigFileHandler {
     json["weather_lat"] = cfg.GetWeatherLat();
     json["weather_lon"] = cfg.GetWeatherLon();
     json["weather_label"] = cfg.GetWeatherLabel();
+    json["weather_divider"] = cfg.GetWeatherDivider();
     json["ubahn_badge"] = cfg.GetUbahnBadge();
     json["touch_mode"] = cfg.GetTouchMode();
     json["touch_threshold"] = cfg.GetTouchThreshold();
@@ -487,6 +494,7 @@ struct ConfigFileHandler {
             cfg.SetWeatherCoords(json["weather_lat"] | 48.1912f,
                                  json["weather_lon"] | 16.4015f,
                                  String(json["weather_label"] | "3. Landstraße"));
+            cfg.SetWeatherDivider(json["weather_divider"] | true);
             cfg.SetUbahnBadge(json["ubahn_badge"] | true);
             cfg.SetTouchMode(json["touch_mode"] | "off");
             cfg.SetTouchThreshold(json["touch_threshold"] | 1200);
@@ -708,7 +716,7 @@ struct ScrollIndex {
  */
 class Screen {
 public:
-  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false, bool show_weather = false, bool use_ubahn_badge = true)
+  Screen(int cnt_rows, int nLinesInRowCount, bool use_smooth = false, bool show_weather = false, bool use_ubahn_badge = true, bool show_weather_divider = true)
     : sp_mid(&tft),
       sp_mid_w(0),
       sp_mid_h(0),
@@ -717,6 +725,7 @@ public:
       sp_tick_h(0),
       use_smooth(use_smooth),
       show_weather(show_weather),
+      show_weather_divider(show_weather_divider),
       use_ubahn_badge(use_ubahn_badge),
       px_max_width_name_text(0),
       px_max_width_pri_cd(0),
@@ -816,6 +825,7 @@ public:
   int GetSubLinesPerRow() const { return cnt_lines_in_row; }
   int GetRowCount() const { return cnt_rows; }
   bool GetShowWeather() const { return show_weather; }
+  bool GetShowWeatherDivider() const { return show_weather_divider; }
   bool GetUbahnBadge() const { return use_ubahn_badge; }
 
   void DrawWeatherBar(const WeatherState& w) {
@@ -1407,6 +1417,9 @@ private:
     }
     if (show_weather) {
       MirrorFillRect(0, ContentHeight() - 1, tft.width(), 2, TFT_BLACK);
+      if (show_weather_divider) {
+        MirrorFillRect(px_margin, ContentHeight(), tft.width() - px_margin * 2, 1, DimColor565(TFT_TEXT, 42));
+      }
     }
   }
 
@@ -1476,6 +1489,7 @@ private:
   int sp_tick_h;
   bool use_smooth;
   bool show_weather;
+  bool show_weather_divider;
   bool use_ubahn_badge;
   int mid_font_h;
   int ticker_font_h;
@@ -1701,10 +1715,11 @@ public:
     const bool want_weather = cfg.GetWeatherEnabled() && g_weather.valid;
 
     if (!p_screen || p_screen->GetRowCount() != eff_rows || p_screen->GetShowWeather() != want_weather
+        || p_screen->GetShowWeatherDivider() != cfg.GetWeatherDivider()
         || p_screen->GetUbahnBadge() != cfg.GetUbahnBadge()) {
       delete p_screen;
       p_screen = new Screen(eff_rows, global_settings.cnt_screen_lines_per_rows,
-                            cfg.UseSmoothFont(), want_weather, cfg.GetUbahnBadge());
+                            cfg.UseSmoothFont(), want_weather, cfg.GetUbahnBadge(), cfg.GetWeatherDivider());
       MirrorFillScreen(TFT_BG);
       showing_status = false;
       g_need_full_redraw = false;
@@ -2825,6 +2840,12 @@ String BuildSettingsPage() {
        "<div class='muted'>GeoSphere Austria 1 km &middot; Temp, Min/Max &amp; Regen 6h/12h</div></div>"
        "<label class='sw'>"
        "<input type='checkbox' name='weather_enabled' value='1'" + String(cfg.GetWeatherEnabled() ? " checked" : "") + ">"
+       "<span></span></label></div>"
+       "<div class='split' style='margin-top:10px;'>"
+       "<div><div style='font-size:.9rem;font-weight:500;'>Trennlinie anzeigen</div>"
+       "<div class='muted'>Feine 1-Pixel-Linie &uuml;ber der Wetterleiste</div></div>"
+       "<label class='sw'>"
+       "<input type='checkbox' name='weather_divider' value='1'" + String(cfg.GetWeatherDivider() ? " checked" : "") + ">"
        "<span></span></label></div>"
        "<div class='div-line'></div>"
        "<div class='muted'>Standort in Wien antippen (Zoom via +/-, Mausrad oder Pinch):</div>"
@@ -3949,6 +3970,7 @@ void StartSettingsServer() {
     if (settingsServer.hasArg("sunset_brightness")) new_config.SetSunsetBrightness(settingsServer.arg("sunset_brightness").toInt());
     if (settingsServer.hasArg("font_style")) new_config.SetFontStyle(settingsServer.arg("font_style"));
     new_config.SetWeatherEnabled(settingsServer.hasArg("weather_enabled"));
+    new_config.SetWeatherDivider(settingsServer.hasArg("weather_divider"));
     if (settingsServer.hasArg("weather_lat") && settingsServer.hasArg("weather_lon")) {
       new_config.SetWeatherCoords(settingsServer.arg("weather_lat").toFloat(),
                                   settingsServer.arg("weather_lon").toFloat(),
@@ -4001,6 +4023,7 @@ void StartSettingsServer() {
       || (old_config.GetTextColorAsString() != new_config.GetTextColorAsString())
       || (old_config.GetFontStyle() != new_config.GetFontStyle())
       || (old_config.GetWeatherEnabled() != new_config.GetWeatherEnabled())
+      || (old_config.GetWeatherDivider() != new_config.GetWeatherDivider())
       || (old_config.GetUbahnBadge() != new_config.GetUbahnBadge());
 
     if (dataMutex && xSemaphoreTake(dataMutex, pdMS_TO_TICKS(200)) == pdTRUE) {
@@ -4554,7 +4577,7 @@ void ScreenUpdateTask(void* pvParameters) {
         delete p_screen;
         p_screen = new Screen(cfg.GetLinesCountAsInt(), global_settings.cnt_screen_lines_per_rows,
                               cfg.UseSmoothFont(), cfg.GetWeatherEnabled() && g_weather.valid,
-                              cfg.GetUbahnBadge());
+                              cfg.GetUbahnBadge(), cfg.GetWeatherDivider());
         MirrorFillScreen(TFT_BG);
         g_need_full_redraw = true;
       }
@@ -4949,7 +4972,8 @@ void setup() {
                         global_settings.cnt_screen_lines_per_rows,
                         global_settings.GetConfig().UseSmoothFont(),
                         false,
-                        global_settings.GetConfig().GetUbahnBadge());
+                        global_settings.GetConfig().GetUbahnBadge(),
+                        global_settings.GetConfig().GetWeatherDivider());
 
   // Arm 90s hardware Task Watchdog (auto-reboots if TLS/Wi-Fi/render ever hangs)
   esp_task_wdt_init(90, true);
