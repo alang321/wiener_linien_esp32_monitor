@@ -1288,6 +1288,9 @@ private:
       } else if (cnt_rows == 3) {
         y_dest = 3;
         y_tick = max(y_dest + 18, slot_h - ticker_font_h - 2);
+      } else {
+        y_dest = -1;
+        y_tick = max(17, slot_h - ticker_font_h + 1);
       }
 
       // Top strip: destination (only redraw when scrolling or text/width changed)
@@ -1331,7 +1334,7 @@ private:
         sp_tick_h = tick_h;
       }
       tick_scroll_idx[idx_row].ensure(sp_tick, ticker_txt);
-      const int icon_area = 18;
+      const int icon_area = 20;
       int avail_w = max(10, px_width - icon_area);
       int tick_w = tick_scroll_idx[idx_row].total_w;
       if (tick_w > avail_w) {
@@ -1410,8 +1413,9 @@ private:
   void SetMaxNameTextWidth_px(int px_w) {
     if (px_w > px_max_width_name_text) {
       px_max_width_name_text = px_w;
-      MirrorFillScreen(TFT_BG);
+      MirrorFillRect(0, 0, tft.width(), ContentHeight(), TFT_BG);
       lines_dirty = true;
+      last_weather_drawn = "";
       for (int i = 0; i < cnt_rows; ++i) {
         last_left_drawn[i] = "";
         last_right_drawn[i] = "";
@@ -1432,8 +1436,9 @@ private:
       changed = true;
     }
     if (changed) {
-      MirrorFillScreen(TFT_BG);
+      MirrorFillRect(0, 0, tft.width(), ContentHeight(), TFT_BG);
       lines_dirty = true;
+      last_weather_drawn = "";
       for (int i = 0; i < cnt_rows; ++i) {
         last_left_drawn[i] = "";
         last_right_drawn[i] = "";
