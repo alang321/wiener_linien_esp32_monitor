@@ -1292,15 +1292,30 @@ private:
       // and scroll the smaller disruption ticker in its own persistent sprite (zero font reloads!)
       int y_dest = 0;
       int y_tick = slot_h - ticker_font_h;
+      int tick_draw_y = 0;
       if (cnt_rows <= 2) {
         y_dest = max(0, (slot_h - (mid_font_h + 4 + ticker_font_h)) / 2);
         y_tick = y_dest + mid_font_h + 4;
       } else if (cnt_rows == 3) {
-        y_dest = 3;
-        y_tick = max(y_dest + 18, slot_h - ticker_font_h - 2);
+        if (!use_smooth) {
+          y_dest = (slot_h >= 52) ? 1 : -3;
+          y_tick = max(y_dest + 30, slot_h - 22);
+          tick_draw_y = (slot_h - y_tick >= 22) ? 0 : -2;
+        } else {
+          y_dest = (slot_h >= 52) ? 2 : 0;
+          y_tick = max(y_dest + 27, slot_h - 20);
+          tick_draw_y = 0;
+        }
       } else {
-        y_dest = -1;
-        y_tick = max(17, slot_h - ticker_font_h + 1);
+        if (!use_smooth) {
+          y_dest = -3;
+          y_tick = max(19, slot_h - 17);
+          tick_draw_y = -3;
+        } else {
+          y_dest = -2;
+          y_tick = max(17, slot_h - 18);
+          tick_draw_y = -1;
+        }
       }
 
       // Top strip: destination (only redraw when scrolling or text/width changed)
@@ -1355,10 +1370,10 @@ private:
       }
       sp_tick.fillSprite(TFT_BG);
       sp_tick.setTextColor(TFT_TEXT, TFT_BG);
-      tick_scroll_idx[idx_row].drawClipped(sp_tick, vec_ticker_x[idx_row], 0, icon_area, px_width);
+      tick_scroll_idx[idx_row].drawClipped(sp_tick, vec_ticker_x[idx_row], tick_draw_y, icon_area, px_width);
       // Mask left edge and draw crisp stationary (i) info icon (LED-pixelated or smooth)
       sp_tick.fillRect(0, 0, icon_area, tick_h, TFT_BG);
-      sp_tick.drawString(WL_INFO_UTF8, 0, 0);
+      sp_tick.drawString(WL_INFO_UTF8, 0, tick_draw_y);
       MirrorPushSprite(sp_tick, x_cord, row_y + y_tick);
       return;
     }
